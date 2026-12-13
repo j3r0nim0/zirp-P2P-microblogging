@@ -1,4 +1,4 @@
-import { joinRoom, type DataPayload, type Room } from 'trystero/nostr';
+import { joinRoom, scale, type DataPayload, type Room } from 'trystero';
 import { db, getSettings, runLruEviction } from './db';
 import type { ActiveIdentity } from './keystore';
 import { buildReportTemplate } from './moderation';
@@ -164,7 +164,7 @@ class MeshController {
 
   private closePeerConnection(peerId: string) {
     for (const room of this.rooms.values()) {
-      const pc = room.getPeers()[peerId];
+      const pc = room.getPeers()[peerId]?.connection;
       if (pc) {
         try {
           pc.close();
@@ -176,7 +176,7 @@ class MeshController {
   }
 
   private closePeerInShard(shardId: string, peerId: string) {
-    const pc = this.rooms.get(shardId)?.getPeers()[peerId];
+    const pc = this.rooms.get(shardId)?.getPeers()[peerId]?.connection;
     if (pc) {
       try {
         pc.close();
@@ -423,26 +423,33 @@ class MeshController {
     const room = joinRoom(
       {
         appId: APP_ID,
-        relayUrls: this.activeRelays,
+        relayConfig: { urls: this.activeRelays },
         rtcConfig,
+        use: [scale({ maxDirectPeers: MAX_PEERS_PER_SHARD })],
       },
       shardId
     );
 
-    const [rawSendBatch, rawOnBatch] = room.makeAction<DataPayload>('ev-batch');
-    const [rawSendNeg, rawOnNeg] = room.makeAction<DataPayload>('neg-sync');
+    const batchAction = room.makeAction<DataPayload>('ev-batch');
+    const negAction = room.makeAction<DataPayload>('neg-sync');
 
     const sendBatch = (payload: { events: NostrEvent[] }, targetPeer?: string) => {
-      void rawSendBatch(payload as unknown as DataPayload, targetPeer);
+      void batchAction
+        .send(payload as unknown as DataPayload, targetPeer ? { target: targetPeer } : undefined)
+        .catch(() => {});
     };
     const onBatch = (cb: (payload: { events: NostrEvent[] }, peerId: string) => void) => {
-      rawOnBatch((data, peerId) => cb(data as unknown as { events: NostrEvent[] }, peerId));
+      batchAction.onMessage((data, { peerId }) =>
+        cb(data as unknown as { events: NostrEvent[] }, peerId)
+      );
     };
     const sendNeg = (payload: NegentropyPayload, targetPeer?: string) => {
-      void rawSendNeg(payload as unknown as DataPayload, targetPeer);
+      void negAction
+        .send(payload as unknown as DataPayload, targetPeer ? { target: targetPeer } : undefined)
+        .catch(() => {});
     };
     const onNeg = (cb: (payload: NegentropyPayload, peerId: string) => void) => {
-      rawOnNeg((data, peerId) => cb(data as unknown as NegentropyPayload, peerId));
+      negAction.onMessage((data, { peerId }) => cb(data as unknown as NegentropyPayload, peerId));
     };
 
     this.rooms.set(shardId, room);
@@ -450,7 +457,7 @@ class MeshController {
     this.sendBatchMap.set(shardId, sendBatch);
     this.sendNegMap.set(shardId, sendNeg);
 
-    room.onPeerJoin(async (peerId) => {
+    room.onPeerJoin(async ({ peerId }) => {
       if (this.isPeerBanned(peerId)) {
         this.closePeerInShard(shardId, peerId);
         return;
@@ -491,7 +498,7 @@ class MeshController {
       sendNeg({ type: 'ranges', ranges }, peerId);
     });
 
-    room.onPeerLeave((peerId) => {
+    room.onPeerLeave(({ peerId }) => {
       this.shardPeers.get(shardId)?.delete(peerId);
       if (!this.isPeerInAnyShard(peerId)) {
         this.peers.delete(peerId);
