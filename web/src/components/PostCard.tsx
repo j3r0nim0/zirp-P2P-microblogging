@@ -17,6 +17,7 @@ import { assessPubkey, type TrustAssessment } from '../lib/heuristics';
 import type { ActiveIdentity } from '../lib/keystore';
 import { mesh } from '../lib/mesh';
 import { addToLocalBlacklist, muteAllBotsByOperator } from '../lib/moderation';
+import { WELCOME_BOT_PUBKEY } from '../lib/welcomeBot';
 import type { ProfileMetadata, ReportCategory, StoredEvent } from '../types/nostr';
 
 interface PostCardProps {
@@ -51,6 +52,7 @@ export function PostCard({
   const [trust, setTrust] = useState<TrustAssessment | null>(null);
   const [expandedSuspect, setExpandedSuspect] = useState(false);
   const [flaggedHidden, setFlaggedHidden] = useState(false);
+  const [mutedHidden, setMutedHidden] = useState(false);
   const reportMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -96,6 +98,7 @@ export function PostCard({
   }
 
   const isMe = identity?.pubkey === post.pubkey;
+  const isLocalGuide = post.pubkey === WELCOME_BOT_PUBKEY;
   const authorLabel = formatHandle(profile?.name, post.pubkey);
   const operatorProfile = trust?.verifiedOperator
     ? profilesMap.get(trust.verifiedOperator)
@@ -132,6 +135,7 @@ export function PostCard({
     if (!identity || isMe) return;
     await addToLocalBlacklist(post.pubkey, 'pubkey');
     await mesh.syncMuteList(identity);
+    setMutedHidden(true);
   }
 
   async function handleMuteOperatorBots() {
@@ -149,10 +153,12 @@ export function PostCard({
     setFlaggedHidden(true);
   }
 
-  if (flaggedHidden) {
+  if (flaggedHidden || mutedHidden) {
     return (
       <li className="px-4 py-3 text-xs text-zinc-500">
-        Flagged &amp; hidden. Posts from this account are now muted locally.
+        {flaggedHidden
+          ? 'Flagged & hidden. Posts from this account are now muted locally.'
+          : 'Muted. Posts from this account are now hidden locally.'}
       </li>
     );
   }
@@ -217,15 +223,15 @@ export function PostCard({
 
       {/* Body or Automated Heuristic Collapse */}
       {isSuspected ? (
-        <div className="mt-2 flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-300">
-          <span className="flex items-center gap-1.5">
-            <AlertTriangle className="h-3.5 w-3.5" />
-            Automated activity suspected ({trust?.automationReason})
+        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-300">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Automated activity suspected ({trust?.automationReason})</span>
           </span>
           <button
             type="button"
             onClick={() => setExpandedSuspect(true)}
-            className="underline hover:text-amber-200"
+            className="shrink-0 underline hover:text-amber-200"
           >
             Show anyway
           </button>
@@ -237,62 +243,71 @@ export function PostCard({
       )}
 
       {/* Action Bar */}
-      <div className="mt-2.5 flex flex-wrap items-center gap-4 text-xs text-zinc-500">
-        <button
-          type="button"
-          onClick={() => setShowReplies((v) => !v)}
-          className="flex items-center gap-1 hover:text-sky-400"
-        >
-          <MessageSquare className="h-3.5 w-3.5" />
-          <span>{replies.length}</span>
-        </button>
+      {!isLocalGuide && (
+        <div className="mt-2 -ml-1.5 flex flex-wrap items-center gap-2 text-xs text-zinc-500">
+          <button
+            type="button"
+            onClick={() => setShowReplies((v) => !v)}
+            aria-expanded={showReplies}
+            aria-label={`Replies (${replies.length})`}
+            className="flex items-center gap-1 rounded-md px-2 py-1.5 hover:text-sky-400"
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            <span>{replies.length}</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={handleRepost}
-          className={`flex items-center gap-1 transition ${
-            reposted ? 'text-emerald-400' : 'hover:text-emerald-400'
-          }`}
-        >
-          <Repeat2 className="h-3.5 w-3.5" />
-          <span>{reposted ? 'Reposted' : 'Repost'}</span>
-        </button>
+          <button
+            type="button"
+            onClick={handleRepost}
+            className={`flex items-center gap-1 rounded-md px-2 py-1.5 transition ${
+              reposted ? 'text-emerald-400' : 'hover:text-emerald-400'
+            }`}
+          >
+            <Repeat2 className="h-3.5 w-3.5" />
+            <span>{reposted ? 'Reposted' : 'Repost'}</span>
+          </button>
 
-        {!isMe && identity && (
-          <>
-            <div className="relative" ref={reportMenuRef}>
+          {!isMe && identity && (
+            <>
+              <div className="relative" ref={reportMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setShowReportMenu((v) => !v)}
+                  aria-expanded={showReportMenu}
+                  aria-haspopup="menu"
+                  className="flex items-center gap-1 rounded-md px-2 py-1.5 hover:text-amber-400"
+                >
+                  <Flag className="h-3.5 w-3.5" />
+                  <span>Flag</span>
+                </button>
+                {showReportMenu && (
+                  <div
+                    role="menu"
+                    className="absolute left-0 top-8 z-30 w-44 rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 shadow-xl"
+                  >
+                    {(['unlabeled-bot', 'spam', 'impersonation', 'illegal'] as ReportCategory[]).map(
+                      (cat) => (
+                        <button
+                          key={cat}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => handleReport(cat)}
+                          className="block w-full rounded px-2 py-1.5 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+                        >
+                          Flag as {cat}
+                        </button>
+                      )
+                    )}
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
-                onClick={() => setShowReportMenu((v) => !v)}
-                className="flex items-center gap-1 hover:text-amber-400"
+                onClick={handleMuteAuthor}
+                className="flex items-center gap-1 rounded-md px-2 py-1.5 hover:text-rose-400"
+                title="Mute user locally and stop relaying their events"
               >
-                <Flag className="h-3.5 w-3.5" />
-                <span>Flag</span>
-              </button>
-              {showReportMenu && (
-                <div className="absolute left-0 top-6 z-10 w-44 rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 shadow-xl">
-                  {(['unlabeled-bot', 'spam', 'impersonation', 'illegal'] as ReportCategory[]).map(
-                    (cat) => (
-                      <button
-                        key={cat}
-                        type="button"
-                        onClick={() => handleReport(cat)}
-                        className="block w-full rounded px-2 py-1 text-left text-xs text-zinc-300 hover:bg-zinc-800"
-                      >
-                        Flag as {cat}
-                      </button>
-                    )
-                  )}
-                </div>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={handleMuteAuthor}
-              className="flex items-center gap-1 hover:text-rose-400"
-              title="Mute user locally and stop relaying their events"
-            >
               <Ban className="h-3.5 w-3.5" />
               <span>Mute</span>
             </button>
@@ -301,14 +316,15 @@ export function PostCard({
               <button
                 type="button"
                 onClick={handleMuteOperatorBots}
-                className="text-[11px] text-zinc-500 hover:text-rose-400"
+                className="rounded-md px-2 py-1.5 text-[11px] text-zinc-500 hover:text-rose-400"
               >
                 Mute operator&apos;s bots
               </button>
             )}
           </>
         )}
-      </div>
+        </div>
+      )}
 
       {/* Inline Thread & Reply Composer */}
       {showReplies && (

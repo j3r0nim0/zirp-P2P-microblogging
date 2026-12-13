@@ -32,10 +32,10 @@ export function BotsTab({ bots, followedSet, identity }: BotsTabProps) {
             const isFollowing = followedSet.has(bot.pubkey);
             return (
               <li key={bot.pubkey} className="flex items-start justify-between gap-3 p-3.5">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Bot className="h-4 w-4 text-amber-400" />
-                    <span className="text-sm font-semibold text-zinc-100">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Bot className="h-4 w-4 shrink-0 text-amber-400" />
+                    <span className="truncate text-sm font-semibold text-zinc-100">
                       {formatHandle(bot.name, bot.pubkey)}
                     </span>
                     <span className="font-mono text-xs text-zinc-500">{shortKey(bot.pubkey)}</span>

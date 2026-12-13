@@ -126,7 +126,7 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
             value={wordInput}
             onChange={(e) => setWordInput(e.target.value)}
             placeholder="Mute a keyword…"
-            className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
           />
           <button
             type="submit"
@@ -139,9 +139,9 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
         {blacklist.length > 0 && (
           <ul className="mt-3 divide-y divide-zinc-800/70">
             {blacklist.map((entry) => (
-              <li key={entry.key} className="flex items-center justify-between py-2 text-xs">
-                <div className="flex items-center gap-2 truncate">
-                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
+              <li key={entry.key} className="flex items-center justify-between gap-2 py-2 text-xs">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
                     {entry.type}
                   </span>
                   <span className="truncate font-mono text-zinc-200">{entry.key}</span>
@@ -149,7 +149,8 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
                 <button
                   type="button"
                   onClick={() => handleRemoveBlacklist(entry.key)}
-                  className="text-zinc-500 hover:text-rose-400"
+                  className="shrink-0 rounded p-1.5 text-zinc-400 hover:text-rose-400"
+                  aria-label={`Unmute ${entry.key}`}
                   title="Unmute"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -183,7 +184,7 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
             value={modPubkey}
             onChange={(e) => setModPubkey(e.target.value)}
             placeholder="Moderator npub1… or hex pubkey…"
-            className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
           />
           <button
             type="submit"
@@ -197,10 +198,10 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
         {modPacks.length > 0 && (
           <ul className="mt-3 divide-y divide-zinc-800/70">
             {modPacks.map((pack) => (
-              <li key={pack.pubkey} className="flex items-center justify-between py-2 text-xs">
-                <div className="flex items-center gap-2 truncate">
-                  <Users className="h-3.5 w-3.5 text-emerald-400" />
-                  <span className="font-medium text-zinc-200">{pack.name}</span>
+              <li key={pack.pubkey} className="flex items-center justify-between gap-2 py-2 text-xs">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <Users className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  <span className="truncate font-medium text-zinc-200">{pack.name}</span>
                   <span className="truncate font-mono text-zinc-500">
                     {pack.pubkey.slice(0, 12)}…
                   </span>
@@ -208,7 +209,7 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
                 <button
                   type="button"
                   onClick={() => unsubscribeModPack(pack.pubkey)}
-                  className="text-zinc-500 hover:text-rose-400"
+                  className="shrink-0 rounded px-2 py-1 text-zinc-400 hover:text-rose-400"
                 >
                   Unsubscribe
                 </button>
@@ -242,7 +243,7 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
                 value={wsUrl}
                 onChange={(e) => setWsUrl(e.target.value)}
                 placeholder="wss://relay.yourdomain.example"
-                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+                className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
               />
               <button
                 type="button"
@@ -250,12 +251,16 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
                   void updateSettings({ wsRelayFallbackUrl: wsUrl });
                   setWsSavedMsg('Saved! Reload tab to apply.');
                 }}
-                className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
+                className="shrink-0 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
               >
                 Save URL
               </button>
             </div>
-            {wsSavedMsg && <p className="mt-1 text-[11px] text-sky-400">{wsSavedMsg}</p>}
+            {wsSavedMsg && (
+              <p role="status" aria-live="polite" className="mt-1 text-[11px] text-sky-400">
+                {wsSavedMsg}
+              </p>
+            )}
           </div>
 
           <div className="border-t border-zinc-800 pt-3">
@@ -310,7 +315,11 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
               >
                 Reset Defaults
               </button>
-              {iceSavedMsg && <span className="text-[11px] text-sky-400">{iceSavedMsg}</span>}
+              {iceSavedMsg && (
+                <span role="status" aria-live="polite" className="text-[11px] text-sky-400">
+                  {iceSavedMsg}
+                </span>
+              )}
             </div>
           </div>
         </div>

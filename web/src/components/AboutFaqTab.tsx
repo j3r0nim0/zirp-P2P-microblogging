@@ -68,7 +68,7 @@ export function AboutFaqTab() {
             <strong>Private mutes &amp; mod packs:</strong> Your mute list (
             <span className="font-mono text-zinc-200">kind: 10000</span>) is NIP-44 encrypted inside
             the crypto worker and never gossiped publicly. You can also file NIP-56 reports or
-            subscribe to NIP-32 mod packs in the <strong>Moderation</strong> tab.
+            subscribe to NIP-32 mod packs in the <strong>Safety</strong> tab.
           </li>
         </ul>
       </section>

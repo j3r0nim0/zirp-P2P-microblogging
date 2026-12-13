@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
@@ -8,6 +8,7 @@ import {
   HelpCircle,
   Home,
   KeyRound,
+  Plus,
   Radio,
   Send,
   Shield,
@@ -49,10 +50,12 @@ export default function App() {
   const [pendingFollowPubkey, setPendingFollowPubkey] = useState<string | null>(null);
 
   // Modals & Inputs
+  const [showComposeModal, setShowComposeModal] = useState(false);
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [exportedNsec, setExportedNsec] = useState<string | null>(null);
   const [nsecCopied, setNsecCopied] = useState(false);
   const [importNsecInput, setImportNsecInput] = useState('');
+  const [confirmRestoreNsec, setConfirmRestoreNsec] = useState(false);
   const [importNsecError, setImportNsecError] = useState<string | null>(null);
   const [importNsecDone, setImportNsecDone] = useState(false);
   const [copiedNpub, setCopiedNpub] = useState(false);
@@ -65,6 +68,9 @@ export default function App() {
   const [profileError, setProfileError] = useState<string | null>(null);
   const [nip07Error, setNip07Error] = useState<string | null>(null);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const followInputRef = useRef<HTMLInputElement>(null);
+  const composeTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const profileTriggerRef = useRef<HTMLButtonElement>(null);
 
   const settings = useLiveQuery(() => getSettings(), [], DEFAULT_SETTINGS);
   const allProfiles = useLiveQuery(() => db.profiles.toArray(), [], []);
@@ -75,6 +81,7 @@ export default function App() {
   );
   const modPacks = useLiveQuery(() => db.mod_packs.toArray(), [], []);
   const reportsCount = useLiveQuery(() => db.reports.count(), [], 0);
+  const blacklistCount = useLiveQuery(() => db.blacklist.count(), [], 0);
 
   const followedSet = useMemo(
     () => new Set(myFollowEdges.map((e) => e.target)),
@@ -132,6 +139,7 @@ export default function App() {
       myFollowEdges.length,
       modPacks.length,
       reportsCount,
+      blacklistCount,
       identity?.pubkey,
     ],
     []
@@ -181,11 +189,25 @@ export default function App() {
       if (e.key === 'Escape') {
         setShowKeyModal(false);
         setExportedNsec(null);
+        setConfirmRestoreNsec(false);
+        profileTriggerRef.current?.focus();
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showKeyModal]);
+
+  useEffect(() => {
+    if (!showComposeModal) return;
+    composeTextareaRef.current?.focus();
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setShowComposeModal(false);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showComposeModal]);
 
   // Auto-hide revealed nsec after 20s and immediately on tab switch / window blur
   useEffect(() => {
@@ -216,6 +238,7 @@ export default function App() {
     try {
       await mesh.publishPost(draft, identity);
       setDraft('');
+      setShowComposeModal(false);
     } catch (err) {
       setPublishError(err instanceof Error ? err.message : 'Failed to publish post');
     } finally {
@@ -273,73 +296,100 @@ export default function App() {
     setNsecCopied(false);
   }
 
+  async function safeCopy(text: string): Promise<boolean> {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function handleCopyNsec() {
     if (!exportedNsec) return;
-    await navigator.clipboard.writeText(exportedNsec);
-    setNsecCopied(true);
-    setTimeout(() => setNsecCopied(false), 1500);
+    if (await safeCopy(exportedNsec)) {
+      setNsecCopied(true);
+      setTimeout(() => setNsecCopied(false), 1500);
+    }
   }
 
   async function handleCopyNpub() {
     if (!identity) return;
-    await navigator.clipboard.writeText(identity.npub);
-    setCopiedNpub(true);
-    setTimeout(() => setCopiedNpub(false), 1500);
+    if (await safeCopy(identity.npub)) {
+      setCopiedNpub(true);
+      setTimeout(() => setCopiedNpub(false), 1500);
+    }
   }
 
   async function handleImportNsec(e: React.FormEvent) {
     e.preventDefault();
     setImportNsecError(null);
     setImportNsecDone(false);
+    if (!confirmRestoreNsec) {
+      setConfirmRestoreNsec(true);
+      return;
+    }
     try {
       const restored = await importLocalNsec(importNsecInput);
       setIdentity(restored);
       mesh.setMyPubkey(restored.pubkey);
       setExportedNsec(null);
       setImportNsecInput('');
+      setConfirmRestoreNsec(false);
       setImportNsecDone(true);
-      setTimeout(() => setImportNsecDone(false), 3000);
+      setTimeout(() => setImportNsecDone(false), 4000);
     } catch (err) {
       setImportNsecError(err instanceof Error ? err.message : 'Failed to import nsec');
+      setConfirmRestoreNsec(false);
     }
   }
 
   async function handleCopyFollowLink() {
     if (!identity) return;
     const url = `${window.location.origin}${window.location.pathname}?follow=${identity.npub}`;
-    await navigator.clipboard.writeText(url);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (await safeCopy(url)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }
   }
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
       {/* Top Bar */}
       <header className="sticky top-0 z-10 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
-        <div className="mx-auto flex max-w-2xl items-center justify-between px-4 py-3">
-          <div className="flex items-center gap-2.5">
-            <Radio className="h-5 w-5 text-sky-400" />
-            <span className="font-semibold tracking-tight">Tweeter P2P</span>
-            <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-xs text-zinc-400">
+        <div className="mx-auto flex max-w-2xl items-center justify-between gap-2 px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <Radio className="h-5 w-5 shrink-0 text-sky-400" />
+            <h1 className="whitespace-nowrap font-semibold tracking-tight">Tweeter P2P</h1>
+            <span
+              title={
+                meshStatus.isLeader
+                  ? 'Active leader tab holding WebRTC connections'
+                  : 'Synced secondary tab'
+              }
+              className="whitespace-nowrap rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-xs text-zinc-400"
+            >
               {meshStatus.peerCount} {meshStatus.peerCount === 1 ? 'peer' : 'peers'}
-              {meshStatus.isLeader ? ' · leader' : ' · synced'}
             </span>
           </div>
 
           <button
+            ref={profileTriggerRef}
             type="button"
             onClick={() => setShowKeyModal(true)}
-            className="flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-zinc-700"
+            className="flex max-w-[10rem] shrink-0 items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:border-zinc-700"
           >
-            <KeyRound className="h-3.5 w-3.5 text-sky-400" />
-            {identity
-              ? formatHandle(profilesMap.get(identity.pubkey)?.name, identity.pubkey)
-              : 'Loading…'}
+            <KeyRound className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+            <span className="truncate">
+              {identity
+                ? formatHandle(profilesMap.get(identity.pubkey)?.name, identity.pubkey)
+                : 'Loading…'}
+            </span>
           </button>
         </div>
       </header>
 
-      <main className="mx-auto min-h-[calc(100vh-52px)] max-w-2xl border-x border-zinc-800/70 pb-20">
+      <main className="mx-auto min-h-[calc(100vh-52px)] max-w-2xl border-x border-zinc-800/70 pb-[calc(4.5rem+env(safe-area-inset-bottom))] scroll-pb-20">
         {/* First-Run WebRTC IP Privacy Notice */}
         {!settings.ipNoticeDismissed && (
           <div className="flex items-start justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
@@ -354,7 +404,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => updateSettings({ ipNoticeDismissed: true })}
-              className="shrink-0 text-amber-300/80 hover:text-amber-100"
+              className="-mr-1.5 -mt-1 shrink-0 rounded p-1.5 text-amber-300/80 hover:text-amber-100"
               aria-label="Dismiss IP privacy notice"
             >
               <X className="h-3.5 w-3.5" />
@@ -376,21 +426,24 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setShowKeyModal(true)}
-                  className="rounded-full bg-sky-500/20 px-2.5 py-1 font-medium text-sky-300 hover:bg-sky-500/30"
+                  className="rounded-full bg-sky-500/20 px-3 py-1.5 font-medium text-sky-300 hover:bg-sky-500/30"
                 >
                   Setup Profile &amp; Backup
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTab('following')}
-                  className="rounded-full border border-zinc-700 px-2.5 py-1 text-zinc-300 hover:bg-zinc-800"
+                  onClick={() => {
+                    setTab('following');
+                    setTimeout(() => followInputRef.current?.focus(), 50);
+                  }}
+                  className="rounded-full border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
                 >
                   Follow Friends
                 </button>
                 <button
                   type="button"
                   onClick={() => setOnboardingDismissed(true)}
-                  className="text-zinc-500 hover:text-zinc-300"
+                  className="rounded p-1.5 text-zinc-400 hover:text-zinc-200"
                   aria-label="Dismiss onboarding card"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -428,76 +481,47 @@ export default function App() {
 
         {(tab === 'home' || tab === 'following') && (
           <>
-            {/* Composer */}
-            <form onSubmit={handlePost} className="border-b border-zinc-800/80 p-4">
-              <textarea
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                placeholder="Write a plain-text post (max 500 chars, zero links)…"
-                rows={3}
-                className="w-full resize-none bg-transparent text-base text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
-              />
-
-              {(publishError || (liveValidation && !liveValidation.ok)) && (
-                <p className="mt-2 text-xs text-rose-400">
-                  {publishError ?? liveValidation?.reason}
-                </p>
-              )}
-
-              <div className="mt-3 flex items-center justify-between border-t border-zinc-900 pt-3">
-                <div className="flex items-center gap-2 text-xs text-zinc-500">
-                  <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                  <span>
-                    Signed in worker · Zero links
-                    {settings.requirePowForUnknown ? ` · PoW ${settings.humanPowBits}b` : ''}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <span
-                    className={`text-xs tabular-nums ${
-                      charCount > MAX_POST_CHARS ? 'text-rose-400' : 'text-zinc-500'
-                    }`}
-                  >
-                    {charCount}/{MAX_POST_CHARS}
-                  </span>
-                  <button
-                    type="submit"
-                    disabled={
-                      publishing ||
-                      !identity ||
-                      draft.trim().length === 0 ||
-                      Boolean(liveValidation && !liveValidation.ok)
-                    }
-                    className="flex items-center gap-1.5 rounded-full bg-sky-500 px-4 py-1.5 text-sm font-medium text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    {publishing ? 'Signing…' : 'Post'}
-                  </button>
-                </div>
-              </div>
-            </form>
+            {/* Feed Scope Sub-Header */}
+            <div className="border-b border-zinc-800/70 bg-zinc-950 px-4 py-2 text-[11px] text-zinc-400">
+              {tab === 'home'
+                ? 'Web of Trust · People you follow & friends-of-friends'
+                : 'Following · Only accounts you follow directly'}
+            </div>
 
             {/* Quick Follow-by-Key Bar in Following Tab */}
             {tab === 'following' && (
-              <div className="border-b border-zinc-800/80 bg-zinc-900/30 px-4 py-3">
+              <div className="space-y-2 border-b border-zinc-800/80 bg-zinc-900/30 px-4 py-3">
                 <form onSubmit={handleFollowByKey} className="flex gap-2">
                   <input
+                    ref={followInputRef}
                     type="text"
                     value={followInput}
                     onChange={(e) => setFollowInput(e.target.value)}
-                    placeholder="Paste npub1… or 64-char hex pubkey to follow"
-                    className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+                    placeholder="Paste friend's npub1… or hex pubkey"
+                    className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
                   />
                   <button
                     type="submit"
-                    className="inline-flex items-center gap-1 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
                   >
                     <UserPlus className="h-3.5 w-3.5" />
                     Follow
                   </button>
                 </form>
-                {followError && <p className="mt-1.5 text-xs text-rose-400">{followError}</p>}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                  <span>No central directory—exchange invite links directly with friends.</span>
+                  {identity && (
+                    <button
+                      type="button"
+                      onClick={handleCopyFollowLink}
+                      className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+                    >
+                      {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                      {copied ? 'Copied!' : 'Copy My Invite Link'}
+                    </button>
+                  )}
+                </div>
+                {followError && <p className="text-xs text-rose-400">{followError}</p>}
               </div>
             )}
 
@@ -536,6 +560,19 @@ export default function App() {
         {tab === 'about' && <AboutFaqTab />}
       </main>
 
+      {/* Floating + Compose Button */}
+      {(tab === 'home' || tab === 'following') && (
+        <button
+          type="button"
+          onClick={() => setShowComposeModal(true)}
+          aria-label="New post"
+          title="New post"
+          className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-4 z-20 flex h-12 w-12 items-center justify-center rounded-full bg-sky-500 text-zinc-950 shadow-lg shadow-sky-500/25 transition hover:bg-sky-400 active:scale-95"
+        >
+          <Plus className="h-6 w-6" />
+        </button>
+      )}
+
       {/* Mobile-Centric Bottom Navigation Bar */}
       <nav
         aria-label="Primary"
@@ -545,8 +582,8 @@ export default function App() {
           {(
             [
               { key: 'home', label: 'Home', icon: Home },
-              { key: 'following', label: `Following (${followedSet.size})`, icon: Users },
-              { key: 'bots', label: `Bots (${discoveredBots.length})`, icon: Bot },
+              { key: 'following', label: 'Following', count: followedSet.size, icon: Users },
+              { key: 'bots', label: 'Bots', count: discoveredBots.length, icon: Bot },
               { key: 'moderation', label: 'Safety', icon: Shield },
               { key: 'about', label: 'About', icon: HelpCircle },
             ] as const
@@ -555,33 +592,139 @@ export default function App() {
               key={item.key}
               type="button"
               onClick={() => setTab(item.key)}
-              className={`flex flex-1 flex-col items-center justify-center gap-0.5 border-t-2 py-2 transition ${
+              aria-current={tab === item.key ? 'page' : undefined}
+              className={`relative flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 border-t-2 px-1 py-2 transition ${
                 tab === item.key
                   ? 'border-sky-400 text-sky-400'
-                  : 'border-transparent text-zinc-500 hover:text-zinc-300'
+                  : 'border-transparent text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              <item.icon className="h-4 w-4" />
-              <span className="truncate">{item.label}</span>
+              <span className="relative">
+                <item.icon className="h-4 w-4" />
+                {'count' in item && item.count > 0 && (
+                  <span className="absolute -right-2.5 -top-1.5 rounded-full bg-zinc-800 px-1 text-[9px] leading-tight text-zinc-200">
+                    {item.count}
+                  </span>
+                )}
+              </span>
+              <span className="w-full truncate text-center">{item.label}</span>
             </button>
           ))}
         </div>
       </nav>
 
+      {/* Compose Post Modal */}
+      {showComposeModal && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4"
+          onClick={() => setShowComposeModal(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="compose-modal-title"
+            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-900 p-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-2.5">
+              <h2 id="compose-modal-title" className="text-sm font-semibold text-zinc-100">
+                New Post
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowComposeModal(false)}
+                aria-label="Close composer"
+                className="rounded p-1.5 text-zinc-400 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handlePost} className="mt-3">
+              <textarea
+                ref={composeTextareaRef}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                placeholder="Write a plain-text post (max 500 chars, zero links)…"
+                rows={4}
+                className="w-full resize-none bg-transparent text-base text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+              />
+
+              {(publishError || (liveValidation && !liveValidation.ok)) && (
+                <p className="mt-2 text-xs text-rose-400">
+                  {publishError ?? liveValidation?.reason}
+                </p>
+              )}
+
+              <div className="mt-3 flex items-center justify-between border-t border-zinc-800 pt-3">
+                <div className="flex items-center gap-1.5 text-xs text-zinc-400">
+                  <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                  <span>Text-only · Zero links</span>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <span
+                    className={`text-xs tabular-nums ${
+                      charCount > MAX_POST_CHARS ? 'text-rose-400' : 'text-zinc-400'
+                    }`}
+                  >
+                    {charCount}/{MAX_POST_CHARS}
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={
+                      publishing ||
+                      !identity ||
+                      draft.trim().length === 0 ||
+                      Boolean(liveValidation && !liveValidation.ok)
+                    }
+                    className="flex items-center gap-1.5 rounded-full bg-sky-500 px-4 py-1.5 text-sm font-medium text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    {publishing ? 'Signing…' : 'Post'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Identity & Profile Modal */}
       {showKeyModal && identity && (
         <div
-          className="fixed inset-0 z-30 flex items-center justify-center bg-black/75 p-4"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4"
           onClick={() => {
             setShowKeyModal(false);
             setExportedNsec(null);
+            setConfirmRestoreNsec(false);
+            profileTriggerRef.current?.focus();
           }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="identity-modal-title"
             className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 p-5 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <h2 className="text-base font-semibold">Identity &amp; Profile</h2>
+            <div className="flex items-center justify-between">
+              <h2 id="identity-modal-title" className="text-base font-semibold">
+                Identity &amp; Profile
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowKeyModal(false);
+                  setExportedNsec(null);
+                  setConfirmRestoreNsec(false);
+                  profileTriggerRef.current?.focus();
+                }}
+                aria-label="Close Identity & Profile"
+                className="rounded p-1.5 text-zinc-400 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
             <p className="mt-1 text-xs text-zinc-400">
               Mode:{' '}
               <span className="text-zinc-200">
@@ -594,8 +737,11 @@ export default function App() {
             {/* Profile Editor (kind: 0) */}
             <form onSubmit={handleSaveProfile} className="mt-4 space-y-2.5 border-b border-zinc-800 pb-4">
               <div>
-                <label className="text-xs text-zinc-400">Display Name (kind: 0)</label>
+                <label htmlFor="profile-name-input" className="text-xs text-zinc-400">
+                  Display Name
+                </label>
                 <input
+                  id="profile-name-input"
                   type="text"
                   value={profileName}
                   onChange={(e) => setProfileName(e.target.value)}
@@ -605,8 +751,11 @@ export default function App() {
                 />
               </div>
               <div>
-                <label className="text-xs text-zinc-400">Text Bio (zero links)</label>
+                <label htmlFor="profile-about-input" className="text-xs text-zinc-400">
+                  Text Bio (zero links)
+                </label>
                 <textarea
+                  id="profile-about-input"
                   value={profileAbout}
                   onChange={(e) => setProfileAbout(e.target.value)}
                   placeholder="Short text-only bio…"
@@ -632,7 +781,8 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleCopyNpub}
-                  className="shrink-0 text-zinc-400 hover:text-zinc-100"
+                  className="shrink-0 rounded p-1.5 text-zinc-400 hover:text-zinc-100"
+                  aria-label="Copy npub"
                   title="Copy npub"
                 >
                   {copiedNpub ? (
@@ -693,26 +843,42 @@ export default function App() {
                 )}
 
                 <form onSubmit={handleImportNsec} className="space-y-2">
-                  <label className="block text-xs text-zinc-400">
+                  <label htmlFor="import-nsec-input" className="block text-xs text-zinc-400">
                     Restore Account (Import nsec1… or 64-hex key)
                   </label>
                   <div className="flex gap-2">
                     <input
+                      id="import-nsec-input"
                       type="password"
                       value={importNsecInput}
-                      onChange={(e) => setImportNsecInput(e.target.value)}
+                      onChange={(e) => {
+                        setImportNsecInput(e.target.value);
+                        setConfirmRestoreNsec(false);
+                      }}
                       placeholder="nsec1..."
                       autoComplete="off"
-                      className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                      className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
                     />
                     <button
                       type="submit"
                       disabled={!importNsecInput.trim()}
-                      className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+                      className="shrink-0 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
                     >
-                      Restore
+                      {confirmRestoreNsec ? 'Confirm Restore' : 'Restore'}
                     </button>
                   </div>
+                  {confirmRestoreNsec && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                      <span>Replaces your current browser key. Back up first!</span>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRestoreNsec(false)}
+                        className="shrink-0 underline hover:text-amber-100"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
                   {importNsecError && <p className="text-xs text-rose-400">{importNsecError}</p>}
                   {importNsecDone && (
                     <p className="text-xs text-emerald-400">
