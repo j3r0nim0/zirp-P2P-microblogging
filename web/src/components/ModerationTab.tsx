@@ -302,6 +302,11 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
                 className="h-4 w-4 accent-sky-500"
               />
             </label>
+            <p className="mt-1 text-[11px] font-medium text-sky-400">
+              {settings.useCustomIceServers
+                ? `Active: Custom list (${parseIceServersInput(settings.customIceServers ?? '').length} server(s))${settings.forceTurnRelay ? ' (TURN relay-only)' : ''}`
+                : 'Active: Default STUN (Cloudflare, Nextcloud, Google) — custom list below is inactive.'}
+            </p>
             <p className="mt-1 text-[11px] text-zinc-500">
               ICE pings are sent to every configured STUN/TURN provider (including the default
               Cloudflare, Nextcloud, and Google STUN servers), exposing your public IP to them. Add
@@ -325,14 +330,16 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
             </label>
             <textarea
               rows={3}
+              disabled={!settings.useCustomIceServers}
               value={iceInput}
               onChange={(e) => setIceInput(e.target.value)}
               placeholder={'stun:stun.cloudflare.com:3478\nturns:turn.yourdomain.example:443 | user | pass'}
-              className="mt-2 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200 focus:border-sky-500 focus:outline-none"
+              className="mt-2 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
             />
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                disabled={!settings.useCustomIceServers}
                 onClick={() => {
                   const parsed = parseIceServersInput(iceInput);
                   void updateSettings({ customIceServers: iceInput });
@@ -342,7 +349,7 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
                       : 'Cleared custom list (using default STUN servers).'
                   );
                 }}
-                className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
+                className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Save ICE Servers
               </button>
