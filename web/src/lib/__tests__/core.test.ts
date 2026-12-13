@@ -2,7 +2,21 @@ import { describe, it, expect } from 'vitest';
 import { sanitizePostText, validateEventEnvelope } from '../sanitizer';
 import { countLeadingZeroBits, mineNip13Nonce } from '../pow';
 import { computeFingerprint, buildRanges, diffRanges } from '../negentropy';
-import { DEFAULT_ICE_SERVERS, parseIceServersInput } from '../shards';
+import {
+  DEFAULT_ICE_SERVERS,
+  DEFAULT_SHARD_COUNT,
+  getAuthorShard,
+  parseIceServersInput,
+} from '../shards';
+import {
+  GOSSIP_FANOUT,
+  MAX_ACTIVE_SHARDS,
+  MAX_PEERS_PER_SHARD,
+  MAX_TOTAL_PEERS,
+  selectGossipTargets,
+  selectPriorityShards,
+  shouldAcceptPeer,
+} from '../overlay';
 import { formatHandle, shortKey } from '../handles';
 import type { NostrEvent } from '../../types/nostr';
 
@@ -190,5 +204,73 @@ describe('handles: formatHandle', () => {
   it('falls back to shortKey when display name is blank', () => {
     expect(formatHandle(undefined, pubkey)).toBe(shortKey(pubkey));
     expect(formatHandle('   ', pubkey)).toBe(shortKey(pubkey));
+  });
+});
+
+describe('overlay: bounded-degree scaling', () => {
+  it('sets DEFAULT_SHARD_COUNT to 16', () => {
+    expect(DEFAULT_SHARD_COUNT).toBe(16);
+  });
+
+  it('prioritizes my shard first, ranks by follow density, and caps at MAX_ACTIVE_SHARDS', () => {
+    const myPubkey = '00'.repeat(32);
+    const myShard = getAuthorShard(myPubkey);
+
+    const pubkeys = Array.from({ length: 100 }, (_, i) => i.toString(16).padStart(64, '0'));
+    const selected = selectPriorityShards(myPubkey, pubkeys);
+
+    expect(selected.length).toBeLessThanOrEqual(MAX_ACTIVE_SHARDS);
+    expect(selected[0]).toBe(myShard);
+    expect(new Set(selected).size).toBe(selected.length);
+
+    // Explicitly pack 5 followed pubkeys into a target shard distinct from myShard
+    const heavyPubkeys: string[] = [];
+    let heavyShard: string | null = null;
+    for (let i = 1; i < 1000 && heavyPubkeys.length < 5; i++) {
+      const candidate = i.toString(16).padStart(64, 'a');
+      const s = getAuthorShard(candidate);
+      if (s !== myShard && (!heavyShard || s === heavyShard)) {
+        heavyShard = s;
+        heavyPubkeys.push(candidate);
+      }
+    }
+    const singleFollows: string[] = [];
+    for (let i = 1000; i < 2000 && singleFollows.length < 10; i++) {
+      const candidate = i.toString(16).padStart(64, 'b');
+      const s = getAuthorShard(candidate);
+      if (s !== myShard && s !== heavyShard && !singleFollows.some((p) => getAuthorShard(p) === s)) {
+        singleFollows.push(candidate);
+      }
+    }
+    const ranked = selectPriorityShards(myPubkey, [...singleFollows, ...heavyPubkeys]);
+    expect(ranked[0]).toBe(myShard);
+    expect(ranked[1]).toBe(heavyShard);
+    expect(ranked).toHaveLength(MAX_ACTIVE_SHARDS);
+  });
+
+  it('enforces per-shard and total peer limits in shouldAcceptPeer', () => {
+    expect(shouldAcceptPeer(0, 0)).toBe(true);
+    expect(shouldAcceptPeer(MAX_PEERS_PER_SHARD - 1, MAX_TOTAL_PEERS - 1)).toBe(true);
+    expect(shouldAcceptPeer(MAX_PEERS_PER_SHARD, 10)).toBe(false);
+    expect(shouldAcceptPeer(2, MAX_TOTAL_PEERS)).toBe(false);
+  });
+
+  it('caps gossip targets at GOSSIP_FANOUT and excludes sender and banned peers', () => {
+    const peers = Array.from({ length: 12 }, (_, i) => `peer-${i}`);
+    const banned = new Set(['peer-2', 'peer-5']);
+
+    const targets = selectGossipTargets(
+      [...peers, 'peer-0', 'peer-1'],
+      GOSSIP_FANOUT,
+      'peer-0',
+      (id) => banned.has(id),
+      () => 0.42
+    );
+
+    expect(targets).toHaveLength(GOSSIP_FANOUT);
+    expect(new Set(targets).size).toBe(GOSSIP_FANOUT);
+    expect(targets).not.toContain('peer-0');
+    expect(targets).not.toContain('peer-2');
+    expect(targets).not.toContain('peer-5');
   });
 });

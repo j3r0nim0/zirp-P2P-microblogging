@@ -40,7 +40,6 @@ import {
 import { mesh } from './lib/mesh';
 import { addToLocalBlacklist, removeFromLocalBlacklist } from './lib/moderation';
 import { MAX_POST_CHARS, sanitizePostText } from './lib/sanitizer';
-import { getAuthorShard } from './lib/shards';
 import { seedWelcomeBotIfFirstRun, WELCOME_BOT_PUBKEY } from './lib/welcomeBot';
 import { DEFAULT_SETTINGS, type MeshStatus, type ProfileMetadata } from './types/nostr';
 
@@ -186,13 +185,9 @@ export default function App() {
     return mesh.onStatus(setMeshStatus);
   }, []);
 
-  // Join deterministic shards for followed authors (bounded to 4 shards max)
+  // Join prioritized deterministic shards for followed authors (capped by overlay)
   useEffect(() => {
-    for (const target of followedSet) {
-      if (target !== WELCOME_BOT_PUBKEY) {
-        mesh.joinShard(getAuthorShard(target));
-      }
-    }
+    void mesh.joinWotShards();
   }, [followedSet]);
 
   useEffect(() => {

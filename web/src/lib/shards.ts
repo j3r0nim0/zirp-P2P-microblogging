@@ -1,4 +1,4 @@
-export const DEFAULT_SHARD_COUNT = 4;
+export const DEFAULT_SHARD_COUNT = 16;
 
 export const DEFAULT_NOSTR_RELAYS = [
   'wss://relay.primal.net',
@@ -41,8 +41,8 @@ export function parseIceServersInput(raw: string): RTCIceServer[] {
 
 /**
  * Deterministic shard index for an author pubkey to prevent room explosion.
- * Phase 1 joins the primary lobby shard ('shard-0') by default so early peers
- * discover each other immediately; Phase 2 expands across shards 0..K-1.
+ * Maps authors into 16 deterministic shards (`tweeter-shard-0..15`), while the
+ * bounded-degree overlay limits how many shards and peers each tab connects to.
  */
 export function getAuthorShard(pubkey: string, shardCount = DEFAULT_SHARD_COUNT): string {
   let hash = 0;

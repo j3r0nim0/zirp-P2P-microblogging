@@ -5,6 +5,16 @@ import { buildReportTemplate } from './moderation';
 import { buildRanges, diffRanges } from './negentropy';
 import { sanitizePostText } from './sanitizer';
 import {
+  GOSSIP_FANOUT,
+  MAX_ACTIVE_SHARDS,
+  MAX_PEERS_PER_SHARD,
+  MAX_TOTAL_PEERS,
+  PEER_SHED_COOLDOWN_MS,
+  selectGossipTargets,
+  selectPriorityShards,
+  shouldAcceptPeer,
+} from './overlay';
+import {
   DEFAULT_ICE_SERVERS,
   DEFAULT_NOSTR_RELAYS,
   getAuthorShard,
@@ -32,6 +42,7 @@ const MAX_NEG_ROUNDS_PER_MIN = 8;
 const MAX_NEG_RANGES_PER_MSG = 16;
 const MAX_GLOBAL_EGRESS_PER_MIN = 240;
 const MAX_OFFERED_IDS_PER_PEER = 500;
+const MAX_SHED_MAP_SIZE = 2000;
 const WORKER_TIMEOUT_MS = 15_000;
 
 type StatusListener = (status: MeshStatus) => void;
@@ -51,10 +62,12 @@ class MeshController {
   >();
   private channel: BroadcastChannel;
   private rooms = new Map<string, Room>();
+  private shardPeers = new Map<string, Set<string>>();
   private sendBatchMap = new Map<string, (payload: { events: NostrEvent[] }, targetPeer?: string) => void>();
   private sendNegMap = new Map<string, (payload: NegentropyPayload, targetPeer?: string) => void>();
   private peers = new Set<string>();
   private bannedPeers = new Map<string, number>();
+  private shedPeers = new Map<string, number>();
   private peerIngressCounts = new Map<string, { windowStart: number; count: number }>();
   private peerNegCounts = new Map<string, { windowStart: number; count: number }>();
   private offeredIdsByPeer = new Map<string, Set<string>>();
@@ -162,6 +175,32 @@ class MeshController {
     }
   }
 
+  private closePeerInShard(shardId: string, peerId: string) {
+    const pc = this.rooms.get(shardId)?.getPeers()[peerId];
+    if (pc) {
+      try {
+        pc.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  private isPeerInAnyShard(peerId: string): boolean {
+    for (const peers of this.shardPeers.values()) {
+      if (peers.has(peerId)) return true;
+    }
+    return false;
+  }
+
+  private recordShedPeer(shardId: string, peerId: string) {
+    if (this.shedPeers.size >= MAX_SHED_MAP_SIZE) {
+      const oldest = this.shedPeers.keys().next().value;
+      if (oldest) this.shedPeers.delete(oldest);
+    }
+    this.shedPeers.set(`${shardId}:${peerId}`, Date.now() + PEER_SHED_COOLDOWN_MS);
+  }
+
   private callWorker(req: WorkerRequest): Promise<WorkerResponse> {
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
@@ -227,10 +266,13 @@ class MeshController {
 
     setInterval(() => {
       void runLruEviction(this.myPubkey);
-      // Sweep expired ban entries
+      // Sweep expired ban and shed cooldown entries
       const t = Date.now();
       for (const [pid, until] of this.bannedPeers) {
         if (until <= t) this.bannedPeers.delete(pid);
+      }
+      for (const [key, until] of this.shedPeers) {
+        if (until <= t) this.shedPeers.delete(key);
       }
     }, 10 * 60 * 1000);
 
@@ -239,14 +281,16 @@ class MeshController {
 
   public async joinWotShards() {
     if (!this.isLeader) return;
-    if (this.myPubkey) {
-      this.joinShard(getAuthorShard(this.myPubkey));
-      const follows = await db.follows.where('follower').equals(this.myPubkey).toArray();
-      for (const edge of follows) {
-        if (edge.target !== WELCOME_BOT_PUBKEY) {
-          this.joinShard(getAuthorShard(edge.target));
-        }
-      }
+    if (!this.myPubkey) return;
+
+    const follows = await db.follows.where('follower').equals(this.myPubkey).toArray();
+    const followedPubkeys = follows
+      .map((edge) => edge.target)
+      .filter((target) => target !== WELCOME_BOT_PUBKEY);
+
+    const targetShards = selectPriorityShards(this.myPubkey, followedPubkeys, MAX_ACTIVE_SHARDS);
+    for (const shardId of targetShards) {
+      this.joinShard(shardId);
     }
   }
 
@@ -370,7 +414,7 @@ class MeshController {
   }
 
   public joinShard(shardId: string) {
-    if (!this.isLeader || this.rooms.has(shardId)) return;
+    if (!this.isLeader || this.rooms.has(shardId) || this.rooms.size >= MAX_ACTIVE_SHARDS) return;
 
     const rtcConfig: RTCConfiguration = this.forceTurnRelay
       ? { iceServers: this.iceServers, iceTransportPolicy: 'relay' }
@@ -402,15 +446,26 @@ class MeshController {
     };
 
     this.rooms.set(shardId, room);
+    this.shardPeers.set(shardId, new Set());
     this.sendBatchMap.set(shardId, sendBatch);
     this.sendNegMap.set(shardId, sendNeg);
 
     room.onPeerJoin(async (peerId) => {
       if (this.isPeerBanned(peerId)) {
-        this.closePeerConnection(peerId);
+        this.closePeerInShard(shardId, peerId);
         return;
       }
 
+      const shardSet = this.shardPeers.get(shardId);
+      if (!shardSet || shardSet.has(peerId)) return;
+
+      if (!shouldAcceptPeer(shardSet.size, this.peers.size, MAX_PEERS_PER_SHARD, MAX_TOTAL_PEERS)) {
+        this.recordShedPeer(shardId, peerId);
+        this.closePeerInShard(shardId, peerId);
+        return;
+      }
+
+      shardSet.add(peerId);
       this.peers.add(peerId);
       this.emitStatus();
 
@@ -437,11 +492,14 @@ class MeshController {
     });
 
     room.onPeerLeave((peerId) => {
-      this.peers.delete(peerId);
-      // Prune per-peer counters to prevent unbounded memory growth
-      this.peerIngressCounts.delete(peerId);
-      this.peerNegCounts.delete(peerId);
-      this.offeredIdsByPeer.delete(peerId);
+      this.shardPeers.get(shardId)?.delete(peerId);
+      if (!this.isPeerInAnyShard(peerId)) {
+        this.peers.delete(peerId);
+        // Prune per-peer counters to prevent unbounded memory growth
+        this.peerIngressCounts.delete(peerId);
+        this.peerNegCounts.delete(peerId);
+        this.offeredIdsByPeer.delete(peerId);
+      }
       this.emitStatus();
     });
 
@@ -627,6 +685,9 @@ class MeshController {
         if (oldest) this.bannedPeers.delete(oldest);
       }
       this.bannedPeers.set(peerId, bannedUntil);
+      for (const shardSet of this.shardPeers.values()) {
+        shardSet.delete(peerId);
+      }
       this.peers.delete(peerId);
       this.offeredIdsByPeer.delete(peerId);
       this.closePeerConnection(peerId);
@@ -677,9 +738,16 @@ class MeshController {
 
     for (const [shardId, shardEvents] of byShard) {
       const sendBatch = this.sendBatchMap.get(shardId);
-      if (!sendBatch) continue;
-      for (const peerId of this.peers) {
-        if (peerId === excludePeerId || this.isPeerBanned(peerId)) continue;
+      const peersInShard = this.shardPeers.get(shardId);
+      if (!sendBatch || !peersInShard || peersInShard.size === 0) continue;
+
+      const targets = selectGossipTargets(
+        peersInShard,
+        GOSSIP_FANOUT,
+        excludePeerId,
+        (id) => this.isPeerBanned(id)
+      );
+      for (const peerId of targets) {
         for (let i = 0; i < shardEvents.length; i += MAX_BATCH_EVENTS) {
           const chunk = shardEvents.slice(i, i + MAX_BATCH_EVENTS);
           if (!this.consumeGlobalEgress(chunk.length)) return;
