@@ -1,4 +1,3 @@
-import { SimplePool } from 'nostr-tools';
 import { joinRoom, type DataPayload, type Room } from 'trystero/nostr';
 import { db, getSettings, runLruEviction } from './db';
 import type { ActiveIdentity } from './keystore';
@@ -63,7 +62,6 @@ class MeshController {
   private activeRelays: string[] = DEFAULT_NOSTR_RELAYS;
   private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
   private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
-  private relayPool = new SimplePool();
 
   constructor() {
     this.worker = new Worker(new URL('../worker/crypto.worker.ts', import.meta.url), {
@@ -242,27 +240,109 @@ class MeshController {
     }
   }
 
+  private queryRelayOnce(
+    url: string,
+    filter: Record<string, unknown>,
+    timeoutMs = 5000
+  ): Promise<NostrEvent[]> {
+    return new Promise((resolve) => {
+      const collected: NostrEvent[] = [];
+      const subId = `tweeter-${Math.random().toString(36).slice(2, 10)}`;
+      let settled = false;
+      let ws: WebSocket | null = null;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify(['CLOSE', subId]));
+          } catch {
+            // ignore close frame errors
+          }
+        }
+        try {
+          ws?.close();
+        } catch {
+          // ignore
+        }
+        resolve(collected);
+      };
+
+      const timer = window.setTimeout(finish, timeoutMs);
+
+      try {
+        ws = new WebSocket(url);
+        ws.onopen = () => {
+          ws?.send(JSON.stringify(['REQ', subId, filter]));
+        };
+        ws.onmessage = (msg) => {
+          try {
+            const parsed = JSON.parse(String(msg.data));
+            if (!Array.isArray(parsed)) return;
+            if (parsed[0] === 'EVENT' && parsed[1] === subId && parsed[2]) {
+              collected.push(parsed[2] as NostrEvent);
+            } else if (parsed[0] === 'EOSE' && parsed[1] === subId) {
+              finish();
+            }
+          } catch {
+            // ignore malformed relay frames
+          }
+        };
+        ws.onerror = finish;
+        ws.onclose = finish;
+      } catch {
+        finish();
+      }
+    });
+  }
+
   /**
-   * Fetches signed bot profiles (kind: 0) and bot posts (kind: 1) tagged
-   * `#t: ['tweeter-bot']` from active Nostr relays so headless seed-node bots
-   * appear in the Bots tab and Followed feeds.
+   * Fetches signed bot profiles (kind: 0), bot posts (kind: 1) tagged
+   * `#t: ['tweeter-bot']`, and subscribed NIP-32 mod pack labels (kind: 1985)
+   * from active Nostr relays independently so one dead relay never blocks others.
    */
   public async syncBotsFromRelays() {
     if (!this.isLeader || this.activeRelays.length === 0) return;
     try {
       const since = Math.floor(Date.now() / 1000) - 7 * 24 * 3600;
-      const events = await this.relayPool.querySync(this.activeRelays, {
-        kinds: [0, 1],
-        '#t': ['tweeter-bot'],
-        since,
-        limit: 100,
-      });
+      const filters: Record<string, unknown>[] = [
+        { kinds: [0, 1], '#t': ['tweeter-bot'], since, limit: 100 },
+      ];
+
+      const packs = await db.mod_packs.toArray();
+      if (packs.length > 0) {
+        filters.push({
+          kinds: [1985],
+          authors: packs.map((p) => p.pubkey),
+          since,
+          limit: 100,
+        });
+      }
+
+      const queries = this.activeRelays.flatMap((relay) =>
+        filters.map((filter) => this.queryRelayOnce(relay, filter))
+      );
+      const settled = await Promise.allSettled(queries);
+
+      const deduped = new Map<string, NostrEvent>();
+      for (const item of settled) {
+        if (item.status !== 'fulfilled') continue;
+        for (const ev of item.value) {
+          if (ev && typeof ev.id === 'string' && !deduped.has(ev.id)) {
+            deduped.set(ev.id, ev);
+          }
+        }
+      }
+
+      const events = Array.from(deduped.values());
       if (events.length === 0) return;
 
       const res = await this.callWorker({
         type: 'INGEST_EVENTS',
         requestId: crypto.randomUUID(),
-        events: events as unknown as NostrEvent[],
+        events,
         peerId: 'nostr-relay-bots',
         myPubkey: this.myPubkey,
       });

@@ -8,7 +8,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use k256::schnorr::SigningKey;
 use rand::RngCore;
 use regex::Regex;
@@ -257,25 +257,47 @@ async fn relay_publisher_loop(
 ) {
     loop {
         match tokio_tungstenite::connect_async(&relay_url).await {
-            Ok((mut ws, _)) => {
+            Ok((ws, _)) => {
                 info!("Connected to Nostr relay {relay_url}");
+                let (mut write, mut read) = ws.split();
                 if let Ok(msg) = serde_json::to_string(&serde_json::json!(["EVENT", profile_event])) {
-                    if ws.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
+                    if write.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         continue;
                     }
                 }
                 loop {
-                    match rx.recv().await {
-                        Ok(ev) => {
-                            if let Ok(msg) = serde_json::to_string(&serde_json::json!(["EVENT", ev])) {
-                                if ws.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
-                                    break;
+                    tokio::select! {
+                        recv_res = rx.recv() => {
+                            match recv_res {
+                                Ok(ev) => {
+                                    if let Ok(msg) = serde_json::to_string(&serde_json::json!(["EVENT", ev])) {
+                                        if write.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => return,
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => return,
+                        frame = read.next() => {
+                            match frame {
+                                Some(Ok(TungsteniteMessage::Text(txt))) => {
+                                    info!("Relay {relay_url} <- {txt}");
+                                }
+                                Some(Ok(TungsteniteMessage::Ping(payload))) => {
+                                    if write.send(TungsteniteMessage::Pong(payload)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(TungsteniteMessage::Close(_))) | Some(Err(_)) | None => {
+                                    warn!("Relay {relay_url} disconnected");
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
