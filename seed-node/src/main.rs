@@ -49,6 +49,14 @@ struct BotPostRequest {
     content: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct LabelRequest {
+    target_pubkey: String,
+    label: String,
+    namespace: Option<String>,
+    reason: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: &'static str,
@@ -226,6 +234,47 @@ fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'st
     )
 }
 
+fn is_valid_label_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn sign_mod_label_event(
+    state: &SeedState,
+    target_pubkey: String,
+    label: String,
+    namespace: String,
+    reason: String,
+) -> Result<NostrEvent, &'static str> {
+    let target = target_pubkey.trim().to_ascii_lowercase();
+    if target.len() != 64 || !target.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
+        return Err("target_pubkey must be a 64-char hex pubkey");
+    }
+    let clean_label = label.trim().to_string();
+    let clean_ns = namespace.trim().to_string();
+    if !is_valid_label_token(&clean_label) || !is_valid_label_token(&clean_ns) {
+        return Err("label and namespace must be 1..=40 alphanumeric, - or _ characters");
+    }
+    let clean_reason = if reason.trim().is_empty() {
+        String::new()
+    } else {
+        sanitize_text(&reason)?
+    };
+
+    sign_nostr_event(
+        state,
+        1985,
+        vec![
+            vec!["L".to_string(), clean_ns.clone()],
+            vec!["l".to_string(), clean_label, clean_ns],
+            vec!["p".to_string(), target],
+        ],
+        clean_reason,
+    )
+}
+
 fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str> {
     let raw_name = std::env::var("SEED_BOT_NAME").unwrap_or_else(|_| "TweeterSeedBot".to_string());
     let raw_about = std::env::var("SEED_BOT_ABOUT")
@@ -365,31 +414,24 @@ async fn list_events(
     Ok(Json(items))
 }
 
-async fn publish_bot_post(
-    headers: HeaderMap,
-    State(state): State<Arc<SeedState>>,
-    Json(payload): Json<BotPostRequest>,
-) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
-    {
-        let mut times = state.post_timestamps.lock().await;
-        let now = Instant::now();
-        while let Some(&front) = times.front() {
-            if now.duration_since(front) >= Duration::from_secs(60) {
-                times.pop_front();
-            } else {
-                break;
-            }
+async fn check_post_rate_limit(state: &SeedState) -> Result<(), (StatusCode, &'static str)> {
+    let mut times = state.post_timestamps.lock().await;
+    let now = Instant::now();
+    while let Some(&front) = times.front() {
+        if now.duration_since(front) >= Duration::from_secs(60) {
+            times.pop_front();
+        } else {
+            break;
         }
-        if times.len() >= MAX_POSTS_PER_MIN {
-            return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded (max 30 posts/min)"));
-        }
-        times.push_back(now);
     }
-    let clean = sanitize_text(&payload.content).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let event = sign_bot_event(&state, clean)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if times.len() >= MAX_POSTS_PER_MIN {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded (max 30 posts/min)"));
+    }
+    times.push_back(now);
+    Ok(())
+}
 
+async fn cache_and_broadcast(state: &SeedState, event: NostrEvent) -> Json<BotPostResponse> {
     let cached_events = {
         let mut cache = state.cache.write().await;
         if cache.len() >= MAX_CACHED_EVENTS {
@@ -401,11 +443,40 @@ async fn publish_bot_post(
 
     let _ = state.tx.send(event.clone());
 
-    Ok(Json(BotPostResponse {
+    Json(BotPostResponse {
         accepted: true,
         event,
         cached_events,
-    }))
+    })
+}
+
+async fn publish_bot_post(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+    Json(payload): Json<BotPostRequest>,
+) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token)?;
+    check_post_rate_limit(&state).await?;
+    let clean = sanitize_text(&payload.content).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let event = sign_bot_event(&state, clean)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(cache_and_broadcast(&state, event).await)
+}
+
+async fn publish_mod_label(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+    Json(payload): Json<LabelRequest>,
+) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token)?;
+    check_post_rate_limit(&state).await?;
+    let namespace = payload.namespace.unwrap_or_else(|| "moderation".to_string());
+    let reason = payload.reason.unwrap_or_default();
+    let event = sign_mod_label_event(&state, payload.target_pubkey, payload.label, namespace, reason)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    Ok(cache_and_broadcast(&state, event).await)
 }
 
 async fn ws_events(
@@ -521,6 +592,10 @@ async fn main() {
             "/post",
             post(publish_bot_post).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
         )
+        .route(
+            "/label",
+            post(publish_mod_label).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
+        )
         .route("/ws", get(ws_events))
         .with_state(state);
 
@@ -603,6 +678,45 @@ mod tests {
         assert_eq!(prof.kind, 0);
         let parsed: serde_json::Value = serde_json::from_str(&prof.content).unwrap();
         assert_eq!(parsed["bot"], true);
+    }
+
+    #[test]
+    fn sign_mod_label_produces_valid_nip32_kind_1985() {
+        let state = test_state();
+        let target = "11".repeat(32);
+        let ev = sign_mod_label_event(
+            &state,
+            target.clone(),
+            "spam".to_string(),
+            "moderation".to_string(),
+            "Confirmed spam flood".to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(ev.kind, 1985);
+        assert_eq!(
+            ev.tags,
+            vec![
+                vec!["L".to_string(), "moderation".to_string()],
+                vec!["l".to_string(), "spam".to_string(), "moderation".to_string()],
+                vec!["p".to_string(), target],
+            ]
+        );
+
+        let id_bytes = hex::decode(&ev.id).unwrap();
+        let sig_bytes = hex::decode(&ev.sig).unwrap();
+        let sig = Signature::try_from(sig_bytes.as_slice()).unwrap();
+        let vk = VerifyingKey::from_bytes(&hex::decode(&ev.pubkey).unwrap()).unwrap();
+        assert!(vk.verify_raw(&id_bytes, &sig).is_ok());
+
+        assert!(sign_mod_label_event(
+            &state,
+            "not-hex".to_string(),
+            "spam".to_string(),
+            "moderation".to_string(),
+            String::new()
+        )
+        .is_err());
     }
 
     #[test]

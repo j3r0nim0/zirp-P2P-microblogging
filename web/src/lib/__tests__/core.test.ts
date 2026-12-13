@@ -63,6 +63,17 @@ describe('sanitizer: validateEventEnvelope', () => {
       content: JSON.stringify({ name: 'alice', about: 'P2P builder' }),
     });
     expect(validateEventEnvelope(metadataEvent).ok).toBe(true);
+
+    const modLabelEvent = createValidEnvelope({
+      kind: 1985,
+      tags: [
+        ['L', 'moderation'],
+        ['l', 'spam', 'moderation'],
+        ['p', 'c'.repeat(64)],
+      ],
+      content: 'Confirmed spam flood',
+    });
+    expect(validateEventEnvelope(modLabelEvent).ok).toBe(true);
   });
 
   it('rejects unknown event kinds, oversized tags, future timestamps, and invalid kind: 0 JSON', () => {
