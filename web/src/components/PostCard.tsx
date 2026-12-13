@@ -170,7 +170,7 @@ export function PostCard({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-semibold text-zinc-100">{authorLabel}</span>
+          <span className="max-w-[12rem] truncate font-semibold text-zinc-100">{authorLabel}</span>
           <span className="font-mono text-[11px] text-zinc-500">{shortKey(post.pubkey)}</span>
 
           {isMe && (
@@ -194,7 +194,10 @@ export function PostCard({
           )}
 
           {post.pow_bits >= 16 && (
-            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+            <span
+              title="Spam-protection Proof of Work"
+              className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400"
+            >
               PoW {post.pow_bits}b
             </span>
           )}
@@ -358,12 +361,12 @@ export function PostCard({
                 value={replyDraft}
                 onChange={(e) => setReplyDraft(e.target.value)}
                 placeholder="Write a plain-text reply (zero links)…"
-                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={replying || !replyDraft.trim()}
-                className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
+                className="shrink-0 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
               >
                 {replying ? '…' : 'Reply'}
               </button>

@@ -13,6 +13,8 @@
 # Node / Web (web/)
 node_modules/
 web/dist/
+web/dist-single/
+web/public/tweeter.html
 *.tsbuildinfo
 .wrangler/
 coverage/

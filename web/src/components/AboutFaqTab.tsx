@@ -1,8 +1,8 @@
-import { AlertTriangle, Bot, HelpCircle, Radio, Shield } from 'lucide-react';
+import { AlertTriangle, Bot, Download, HelpCircle, Radio, Shield } from 'lucide-react';
 
 export function AboutFaqTab() {
   return (
-    <div className="space-y-5 p-4 text-xs leading-relaxed text-zinc-300">
+    <div className="space-y-5 p-4 text-[13px] leading-relaxed text-zinc-300">
       {/* About Tweeter */}
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
         <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
@@ -122,7 +122,7 @@ export function AboutFaqTab() {
           </div>
           <div>
             <dt className="font-semibold text-zinc-100">
-              Why do two tabs in the same browser say &ldquo;leader&rdquo; and &ldquo;synced&rdquo;?
+              Why does hovering over the peer count say &ldquo;leader&rdquo; or &ldquo;synced&rdquo;?
             </dt>
             <dd className="mt-0.5 text-zinc-400">
               To avoid duplicate WebRTC connections, tabs in the same browser profile elect one{' '}
@@ -144,6 +144,28 @@ export function AboutFaqTab() {
             </dd>
           </div>
         </dl>
+      </section>
+
+      {/* Portable Offline Mirror (Single-File HTML) */}
+      <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+        <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+          <Download className="h-4 w-4 text-sky-400" />
+          <h2>Portable Offline Mirror (Email / AirDrop)</h2>
+        </div>
+        <p className="mt-2 text-zinc-400">
+          Download a self-contained single-file copy (<span className="font-mono text-zinc-300">tweeter.html</span>)
+          to share via AirDrop, email, or USB. Opening a local file starts a fresh browser storage—paste
+          your <span className="font-mono text-zinc-300">nsec</span> in Identity &amp; Profile to
+          restore your account.
+        </p>
+        <a
+          href="/tweeter.html"
+          download="tweeter.html"
+          className="mt-3 inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-sky-500/50 hover:text-sky-300"
+        >
+          <Download className="h-3.5 w-3.5 text-sky-400" />
+          Download Offline App (tweeter.html)
+        </a>
       </section>
     </div>
   );

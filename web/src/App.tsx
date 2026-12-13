@@ -1,18 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { QRCodeSVG } from 'qrcode.react';
 import {
   AlertTriangle,
+  Ban,
   Bot,
   Check,
+  ChevronDown,
   Copy,
   HelpCircle,
   Home,
   KeyRound,
   Plus,
+  QrCode,
   Radio,
   Send,
   Shield,
   ShieldCheck,
+  UserMinus,
   UserPlus,
   Users,
   X,
@@ -31,6 +36,7 @@ import {
   type ActiveIdentity,
 } from './lib/keystore';
 import { mesh } from './lib/mesh';
+import { addToLocalBlacklist, removeFromLocalBlacklist } from './lib/moderation';
 import { MAX_POST_CHARS, sanitizePostText } from './lib/sanitizer';
 import { getAuthorShard } from './lib/shards';
 import { seedWelcomeBotIfFirstRun, WELCOME_BOT_PUBKEY } from './lib/welcomeBot';
@@ -52,6 +58,8 @@ export default function App() {
   // Modals & Inputs
   const [showComposeModal, setShowComposeModal] = useState(false);
   const [showKeyModal, setShowKeyModal] = useState(false);
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [showFriendsDrawer, setShowFriendsDrawer] = useState(false);
   const [exportedNsec, setExportedNsec] = useState<string | null>(null);
   const [nsecCopied, setNsecCopied] = useState(false);
   const [importNsecInput, setImportNsecInput] = useState('');
@@ -70,7 +78,9 @@ export default function App() {
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const followInputRef = useRef<HTMLInputElement>(null);
   const composeTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const composeTriggerRef = useRef<HTMLButtonElement>(null);
   const profileTriggerRef = useRef<HTMLButtonElement>(null);
+  const qrTriggerRef = useRef<HTMLButtonElement>(null);
 
   const settings = useLiveQuery(() => getSettings(), [], DEFAULT_SETTINGS);
   const allProfiles = useLiveQuery(() => db.profiles.toArray(), [], []);
@@ -81,7 +91,13 @@ export default function App() {
   );
   const modPacks = useLiveQuery(() => db.mod_packs.toArray(), [], []);
   const reportsCount = useLiveQuery(() => db.reports.count(), [], 0);
-  const blacklistCount = useLiveQuery(() => db.blacklist.count(), [], 0);
+  const blacklistEntries = useLiveQuery(() => db.blacklist.toArray(), [], []);
+  const blacklistCount = blacklistEntries.length;
+
+  const mutedPubkeys = useMemo(
+    () => new Set(blacklistEntries.filter((b) => b.type === 'pubkey').map((b) => b.key)),
+    [blacklistEntries]
+  );
 
   const followedSet = useMemo(
     () => new Set(myFollowEdges.map((e) => e.target)),
@@ -183,15 +199,27 @@ export default function App() {
     }
   }, [showKeyModal, identity, profilesMap]);
 
+  function closeKeyModal() {
+    setShowKeyModal(false);
+    setExportedNsec(null);
+    setConfirmRestoreNsec(false);
+    profileTriggerRef.current?.focus();
+  }
+
+  function closeComposeModal() {
+    setShowComposeModal(false);
+    composeTriggerRef.current?.focus();
+  }
+
+  function closeQrModal() {
+    setShowQrModal(false);
+    qrTriggerRef.current?.focus();
+  }
+
   useEffect(() => {
     if (!showKeyModal) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
-        setShowKeyModal(false);
-        setExportedNsec(null);
-        setConfirmRestoreNsec(false);
-        profileTriggerRef.current?.focus();
-      }
+      if (e.key === 'Escape') closeKeyModal();
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -201,13 +229,20 @@ export default function App() {
     if (!showComposeModal) return;
     composeTextareaRef.current?.focus();
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
-        setShowComposeModal(false);
-      }
+      if (e.key === 'Escape') closeComposeModal();
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showComposeModal]);
+
+  useEffect(() => {
+    if (!showQrModal) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') closeQrModal();
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showQrModal]);
 
   // Auto-hide revealed nsec after 20s and immediately on tab switch / window blur
   useEffect(() => {
@@ -458,7 +493,7 @@ export default function App() {
             <span>
               Confirm adding{' '}
               <code className="font-mono text-sky-100">{shortKey(pendingFollowPubkey)}</code> to
-              your 1-hop follow graph?
+              your Following list?
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -509,19 +544,129 @@ export default function App() {
                   </button>
                 </form>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
-                  <span>No central directory—exchange invite links directly with friends.</span>
-                  {identity && (
+                  <span>No central directory—share invite links or QR codes with friends.</span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {identity && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleCopyFollowLink}
+                          className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+                        >
+                          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                          {copied ? 'Copied!' : 'Copy Invite Link'}
+                        </button>
+                        <button
+                          ref={qrTriggerRef}
+                          type="button"
+                          onClick={() => setShowQrModal(true)}
+                          className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+                        >
+                          <QrCode className="h-3.5 w-3.5" />
+                          Invite QR
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
-                      onClick={handleCopyFollowLink}
-                      className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+                      onClick={() => setShowFriendsDrawer((v) => !v)}
+                      aria-expanded={showFriendsDrawer}
+                      className="inline-flex items-center gap-1 text-zinc-300 hover:text-zinc-100"
                     >
-                      {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                      {copied ? 'Copied!' : 'Copy My Invite Link'}
+                      <Users className="h-3 w-3" />
+                      Manage Friends ({followedSet.size})
+                      <ChevronDown
+                        className={`h-3 w-3 transition-transform ${showFriendsDrawer ? 'rotate-180' : ''}`}
+                      />
                     </button>
-                  )}
+                  </div>
                 </div>
                 {followError && <p className="text-xs text-rose-400">{followError}</p>}
+
+                {/* Collapsible Friends List (Unfollow + Mute/Unmute) */}
+                {showFriendsDrawer && (
+                  <div className="mt-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-2.5">
+                    {myFollowEdges.length === 0 ? (
+                      <p className="py-2 text-center text-xs text-zinc-500">
+                        You are not following anyone yet.
+                      </p>
+                    ) : (
+                      <ul className="divide-y divide-zinc-800/70">
+                        {myFollowEdges.map((edge) => {
+                          const prof = profilesMap.get(edge.target);
+                          const isMuted = mutedPubkeys.has(edge.target);
+                          const isGuide = edge.target === WELCOME_BOT_PUBKEY;
+                          return (
+                            <li
+                              key={edge.id}
+                              className="flex items-center justify-between gap-2 py-2 text-xs"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="truncate font-medium text-zinc-100">
+                                    {formatHandle(prof?.name, edge.target)}
+                                  </span>
+                                  {isGuide && (
+                                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                      Onboarding Guide
+                                    </span>
+                                  )}
+                                  {!isGuide && prof?.bot && (
+                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                      BOT
+                                    </span>
+                                  )}
+                                  {isMuted && (
+                                    <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
+                                      Muted
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="font-mono text-[11px] text-zinc-500">
+                                  {shortKey(edge.target)}
+                                </span>
+                              </div>
+
+                              {identity && (
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  {!isGuide && (
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        if (isMuted) {
+                                          await removeFromLocalBlacklist(edge.target);
+                                        } else {
+                                          await addToLocalBlacklist(edge.target, 'pubkey');
+                                        }
+                                        await mesh.syncMuteList(identity);
+                                      }}
+                                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition ${
+                                        isMuted
+                                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                                          : 'border-zinc-700 text-zinc-300 hover:border-rose-500/40 hover:text-rose-300'
+                                      }`}
+                                    >
+                                      <Ban className="h-3 w-3" />
+                                      {isMuted ? 'Unmute' : 'Mute'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => mesh.toggleFollow(edge.target, identity)}
+                                    className="inline-flex items-center gap-1 rounded-full border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-rose-500/40 hover:text-rose-300"
+                                  >
+                                    <UserMinus className="h-3 w-3" />
+                                    Unfollow
+                                  </button>
+                                </div>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -530,8 +675,8 @@ export default function App() {
               {posts.length === 0 ? (
                 <div className="p-10 text-center text-sm text-zinc-500">
                   {tab === 'following'
-                    ? 'No posts from followed accounts yet. Follow someone via their npub or shareable link.'
-                    : 'Your Web of Trust feed is empty. Follow a friend via their ?follow= link or npub to start syncing.'}
+                    ? 'No posts from followed accounts yet. Follow someone via their npub or invite link.'
+                    : 'Your Web of Trust feed is empty. Follow a friend via their invite link or npub to start syncing.'}
                 </div>
               ) : (
                 <ul className="divide-y divide-zinc-800/70">
@@ -560,17 +705,22 @@ export default function App() {
         {tab === 'about' && <AboutFaqTab />}
       </main>
 
-      {/* Floating + Compose Button */}
+      {/* Floating + Compose Button (anchored to feed column) */}
       {(tab === 'home' || tab === 'following') && (
-        <button
-          type="button"
-          onClick={() => setShowComposeModal(true)}
-          aria-label="New post"
-          title="New post"
-          className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-4 z-20 flex h-12 w-12 items-center justify-center rounded-full bg-sky-500 text-zinc-950 shadow-lg shadow-sky-500/25 transition hover:bg-sky-400 active:scale-95"
-        >
-          <Plus className="h-6 w-6" />
-        </button>
+        <div className="pointer-events-none fixed inset-x-0 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-20">
+          <div className="mx-auto flex max-w-2xl justify-end px-4">
+            <button
+              ref={composeTriggerRef}
+              type="button"
+              onClick={() => setShowComposeModal(true)}
+              aria-label="New post"
+              title="New post"
+              className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-sky-500 text-zinc-950 shadow-lg shadow-sky-500/25 transition hover:bg-sky-400 active:scale-95"
+            >
+              <Plus className="h-6 w-6" />
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Mobile-Centric Bottom Navigation Bar */}
@@ -617,7 +767,7 @@ export default function App() {
       {showComposeModal && (
         <div
           className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4"
-          onClick={() => setShowComposeModal(false)}
+          onClick={closeComposeModal}
         >
           <div
             role="dialog"
@@ -632,7 +782,7 @@ export default function App() {
               </h2>
               <button
                 type="button"
-                onClick={() => setShowComposeModal(false)}
+                onClick={closeComposeModal}
                 aria-label="Close composer"
                 className="rounded p-1.5 text-zinc-400 hover:text-zinc-100"
               >
@@ -689,16 +839,56 @@ export default function App() {
         </div>
       )}
 
+      {/* Invite QR Code Modal */}
+      {showQrModal && identity && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4"
+          onClick={closeQrModal}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="qr-modal-title"
+            className="w-full max-w-xs rounded-2xl border border-zinc-800 bg-zinc-900 p-5 text-center shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 id="qr-modal-title" className="text-sm font-semibold text-zinc-100">
+                Scan to Follow Me
+              </h2>
+              <button
+                type="button"
+                onClick={closeQrModal}
+                aria-label="Close QR modal"
+                className="rounded p-1.5 text-zinc-400 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 inline-block rounded-xl bg-white p-3">
+              <QRCodeSVG
+                value={`${window.location.origin}${window.location.pathname}?follow=${identity.npub}`}
+                size={196}
+              />
+            </div>
+            <p className="mt-3 break-all font-mono text-[11px] text-zinc-400">{identity.npub}</p>
+            <button
+              type="button"
+              onClick={handleCopyFollowLink}
+              className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-500 py-2 text-xs font-medium text-zinc-950 hover:bg-sky-400"
+            >
+              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              {copied ? 'Copied Invite Link!' : 'Copy Invite Link'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Identity & Profile Modal */}
       {showKeyModal && identity && (
         <div
           className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4"
-          onClick={() => {
-            setShowKeyModal(false);
-            setExportedNsec(null);
-            setConfirmRestoreNsec(false);
-            profileTriggerRef.current?.focus();
-          }}
+          onClick={closeKeyModal}
         >
           <div
             role="dialog"
@@ -713,12 +903,7 @@ export default function App() {
               </h2>
               <button
                 type="button"
-                onClick={() => {
-                  setShowKeyModal(false);
-                  setExportedNsec(null);
-                  setConfirmRestoreNsec(false);
-                  profileTriggerRef.current?.focus();
-                }}
+                onClick={closeKeyModal}
                 aria-label="Close Identity & Profile"
                 className="rounded p-1.5 text-zinc-400 hover:text-zinc-100"
               >
@@ -904,10 +1089,7 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => {
-                setShowKeyModal(false);
-                setExportedNsec(null);
-              }}
+              onClick={closeKeyModal}
               className="mt-4 w-full rounded-lg bg-zinc-800 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
             >
               Close
