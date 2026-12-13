@@ -71,6 +71,7 @@ export interface AppSettings {
   useWsRelayFallback: boolean;
   customIceServers: string;
   useCustomIceServers: boolean;
+  welcomeBotSeeded?: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -88,6 +89,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   useWsRelayFallback: false,
   customIceServers: '',
   useCustomIceServers: false,
+  welcomeBotSeeded: false,
 };
 
 /**

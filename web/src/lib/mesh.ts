@@ -7,9 +7,10 @@ import { sanitizePostText } from './sanitizer';
 import {
   DEFAULT_ICE_SERVERS,
   DEFAULT_NOSTR_RELAYS,
-  GLOBAL_LOBBY_SHARD,
+  getAuthorShard,
   parseIceServersInput,
 } from './shards';
+import { WELCOME_BOT_PUBKEY } from './welcomeBot';
 import type {
   MeshStatus,
   NegentropyPayload,
@@ -103,6 +104,9 @@ class MeshController {
 
   public setMyPubkey(pubkey: string) {
     this.myPubkey = pubkey;
+    if (this.isLeader) {
+      void this.joinWotShards();
+    }
   }
 
   public getStatus(): MeshStatus {
@@ -204,7 +208,7 @@ class MeshController {
         ? parseIceServersInput(settings.customIceServers)
         : DEFAULT_ICE_SERVERS;
 
-    this.joinShard(GLOBAL_LOBBY_SHARD);
+    await this.joinWotShards();
 
     setInterval(() => {
       void runLruEviction(this.myPubkey);
@@ -216,6 +220,19 @@ class MeshController {
     }, 10 * 60 * 1000);
 
     this.emitStatus();
+  }
+
+  public async joinWotShards() {
+    if (!this.isLeader) return;
+    if (this.myPubkey) {
+      this.joinShard(getAuthorShard(this.myPubkey));
+      const follows = await db.follows.where('follower').equals(this.myPubkey).toArray();
+      for (const edge of follows) {
+        if (edge.target !== WELCOME_BOT_PUBKEY) {
+          this.joinShard(getAuthorShard(edge.target));
+        }
+      }
+    }
   }
 
   public joinShard(shardId: string) {
@@ -454,7 +471,9 @@ class MeshController {
   }
 
   private gossipEvents(events: NostrEvent[], excludePeerId?: string) {
-    const publicEvents = events.filter((e) => e.kind !== 10000);
+    const publicEvents = events.filter(
+      (e) => e.kind !== 10000 && e.pubkey !== WELCOME_BOT_PUBKEY
+    );
     if (publicEvents.length === 0) return;
 
     for (const [, sendBatch] of this.sendBatchMap) {
@@ -600,6 +619,10 @@ class MeshController {
       },
       identity
     );
+    if (this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
+      this.joinShard(getAuthorShard(targetPubkey));
+      this.emitStatus();
+    }
   }
 
   public async toggleFollow(
@@ -627,6 +650,11 @@ class MeshController {
       },
       identity
     );
+
+    if (!alreadyFollowing && this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
+      this.joinShard(getAuthorShard(targetPubkey));
+      this.emitStatus();
+    }
 
     return !alreadyFollowing;
   }

@@ -30,6 +30,7 @@ import {
 import { mesh } from './lib/mesh';
 import { MAX_POST_CHARS, sanitizePostText } from './lib/sanitizer';
 import { getAuthorShard } from './lib/shards';
+import { seedWelcomeBotIfFirstRun, WELCOME_BOT_PUBKEY } from './lib/welcomeBot';
 import { DEFAULT_SETTINGS, type MeshStatus, type ProfileMetadata } from './types/nostr';
 
 type TabKey = 'home' | 'following' | 'bots' | 'moderation' | 'about';
@@ -102,10 +103,17 @@ export default function App() {
   // Offline-first reactive timeline with pre-mount quarantine filtering (no DOM flash)
   const posts = useLiveQuery(
     async () => {
-      const rows = await db.events.orderBy('created_at').reverse().limit(250).toArray();
+      const [rows, twoHopEdges] = await Promise.all([
+        db.events.orderBy('created_at').reverse().limit(250).toArray(),
+        db.follows.where('hop').equals(2).toArray(),
+      ]);
+      const twoHopSet = new Set(twoHopEdges.map((e) => e.target));
+
       const candidates = rows.filter((r) => {
         if (r.kind !== 1 || r.reply_to) return false;
         const isFollowed = followedSet.has(r.pubkey) || r.pubkey === identity?.pubkey;
+        const inWot = isFollowed || twoHopSet.has(r.pubkey);
+        if (!inWot) return false;
         if (tab === 'following' && !isFollowed) return false;
         if (r.is_bot && settings.hideUnfollowedBots && !isFollowed) return false;
         return true;
@@ -138,7 +146,8 @@ export default function App() {
   );
 
   useEffect(() => {
-    loadOrCreateIdentity().then((id) => {
+    loadOrCreateIdentity().then(async (id) => {
+      await seedWelcomeBotIfFirstRun(id.pubkey);
       setIdentity(id);
       mesh.setMyPubkey(id.pubkey);
 
@@ -160,7 +169,9 @@ export default function App() {
   // Join deterministic shards for followed authors (bounded to 4 shards max)
   useEffect(() => {
     for (const target of followedSet) {
-      mesh.joinShard(getAuthorShard(target));
+      if (target !== WELCOME_BOT_PUBKEY) {
+        mesh.joinShard(getAuthorShard(target));
+      }
     }
   }, [followedSet]);
 
@@ -442,7 +453,7 @@ export default function App() {
                 <div className="p-10 text-center text-sm text-zinc-500">
                   {tab === 'following'
                     ? 'No posts from followed accounts yet. Follow someone via their npub or shareable link.'
-                    : 'No cached posts yet. Write the first post or wait for WebRTC peers to sync via Negentropy.'}
+                    : 'Your Web of Trust feed is empty. Follow a friend via their ?follow= link or npub to start syncing.'}
                 </div>
               ) : (
                 <ul className="divide-y divide-zinc-800/70">
