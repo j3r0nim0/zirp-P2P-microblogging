@@ -4,7 +4,12 @@ import type { ActiveIdentity } from './keystore';
 import { buildReportTemplate } from './moderation';
 import { buildRanges, diffRanges } from './negentropy';
 import { sanitizePostText } from './sanitizer';
-import { DEFAULT_NOSTR_RELAYS, GLOBAL_LOBBY_SHARD } from './shards';
+import {
+  DEFAULT_ICE_SERVERS,
+  DEFAULT_NOSTR_RELAYS,
+  GLOBAL_LOBBY_SHARD,
+  parseIceServersInput,
+} from './shards';
 import type {
   MeshStatus,
   NegentropyPayload,
@@ -54,6 +59,7 @@ class MeshController {
   private started = false;
   private myPubkey?: string;
   private activeRelays: string[] = DEFAULT_NOSTR_RELAYS;
+  private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
   private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
 
   constructor() {
@@ -193,6 +199,11 @@ class MeshController {
       this.mode = 'nostr-relays';
     }
 
+    this.iceServers =
+      settings.useCustomIceServers && settings.customIceServers?.trim()
+        ? parseIceServersInput(settings.customIceServers)
+        : DEFAULT_ICE_SERVERS;
+
     this.joinShard(GLOBAL_LOBBY_SHARD);
 
     setInterval(() => {
@@ -214,6 +225,7 @@ class MeshController {
       {
         appId: APP_ID,
         relayUrls: this.activeRelays,
+        rtcConfig: { iceServers: this.iceServers },
       },
       shardId
     );

@@ -10,6 +10,7 @@ import {
   subscribeModPack,
   unsubscribeModPack,
 } from '../lib/moderation';
+import { DEFAULT_ICE_SERVERS, parseIceServersInput } from '../lib/shards';
 import type { AppSettings } from '../types/nostr';
 
 interface ModerationTabProps {
@@ -22,6 +23,8 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
   const [modPubkey, setModPubkey] = useState('');
   const [modName, setModName] = useState('');
   const [wsUrl, setWsUrl] = useState(settings.wsRelayFallbackUrl);
+  const [iceInput, setIceInput] = useState(settings.customIceServers ?? '');
+  const [iceSavedMsg, setIceSavedMsg] = useState<string | null>(null);
 
   const blacklist = useLiveQuery(() => db.blacklist.toArray(), [], []);
   const modPacks = useLiveQuery(() => db.mod_packs.toArray(), [], []);
@@ -114,6 +117,62 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
               >
                 Save URL
               </button>
+            </div>
+          </div>
+
+          <div className="border-t border-zinc-800 pt-3">
+            <label className="flex items-center justify-between gap-3">
+              <span className="text-zinc-300">Use custom STUN / TURN (ICE) servers</span>
+              <input
+                type="checkbox"
+                checked={Boolean(settings.useCustomIceServers)}
+                onChange={(e) => {
+                  void updateSettings({ useCustomIceServers: e.target.checked });
+                  setIceSavedMsg('Reload tab to apply ICE server changes.');
+                }}
+                className="h-4 w-4 accent-sky-500"
+              />
+            </label>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              Default uses {DEFAULT_ICE_SERVERS.length} global/APAC STUN servers (Cloudflare,
+              MiWiFi, QQ, Nextcloud, Google). Add one entry per line (optionally{' '}
+              <span className="font-mono">turns:host:443 | user | pass</span> for CGNAT/TCP fallback).
+            </p>
+            <textarea
+              rows={3}
+              value={iceInput}
+              onChange={(e) => setIceInput(e.target.value)}
+              placeholder={'stun:stun.cloudflare.com:3478\nturns:turn.yourdomain.example:443 | user | pass'}
+              className="mt-2 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200 focus:border-sky-500 focus:outline-none"
+            />
+            <div className="mt-2 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const parsed = parseIceServersInput(iceInput);
+                  void updateSettings({ customIceServers: iceInput });
+                  setIceSavedMsg(
+                    iceInput.trim()
+                      ? `Saved ${parsed.length} ICE server(s). Reload tab to apply.`
+                      : 'Cleared custom list (using default STUN servers).'
+                  );
+                }}
+                className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
+              >
+                Save ICE Servers
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIceInput('');
+                  void updateSettings({ customIceServers: '', useCustomIceServers: false });
+                  setIceSavedMsg('Reset to default multi-region STUN servers.');
+                }}
+                className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+              >
+                Reset Defaults
+              </button>
+              {iceSavedMsg && <span className="text-[11px] text-sky-400">{iceSavedMsg}</span>}
             </div>
           </div>
         </div>

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { sanitizePostText, validateEventEnvelope } from '../sanitizer';
 import { countLeadingZeroBits, mineNip13Nonce } from '../pow';
 import { computeFingerprint, buildRanges, diffRanges } from '../negentropy';
+import { DEFAULT_ICE_SERVERS, parseIceServersInput } from '../shards';
 import type { NostrEvent } from '../../types/nostr';
 
 function createValidEnvelope(overrides: Partial<NostrEvent> = {}): NostrEvent {
@@ -139,5 +140,26 @@ describe('negentropy: computeFingerprint, buildRanges & diffRanges', () => {
 
     const diff = diffRanges(localItems, remoteRanges);
     expect(diff.localIdsToSend).toContain(e2.id);
+  });
+});
+
+describe('shards: parseIceServersInput', () => {
+  it('parses STUN and authenticated TURN entries and ignores comments/invalid lines', () => {
+    const parsed = parseIceServersInput(`
+      # Primary regional STUN
+      stun:stun.cloudflare.com:3478
+      turns:turn.example.com:443 | alice | s3cr3t
+      http://not-an-ice-url.example
+    `);
+
+    expect(parsed).toEqual([
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'turns:turn.example.com:443', username: 'alice', credential: 's3cr3t' },
+    ]);
+  });
+
+  it('falls back to DEFAULT_ICE_SERVERS when input is empty or invalid', () => {
+    expect(parseIceServersInput('')).toEqual(DEFAULT_ICE_SERVERS);
+    expect(parseIceServersInput('https://bad.example')).toEqual(DEFAULT_ICE_SERVERS);
   });
 });
