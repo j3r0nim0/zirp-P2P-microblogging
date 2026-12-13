@@ -9,8 +9,6 @@ export const DEFAULT_NOSTR_RELAYS = [
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.miwifi.com:3478' },
-  { urls: 'stun:stun.qq.com:3478' },
   { urls: 'stun:stun.nextcloud.com:443' },
   { urls: 'stun:stun.l.google.com:19302' },
 ];

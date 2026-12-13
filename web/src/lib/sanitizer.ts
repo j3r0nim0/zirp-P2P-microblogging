@@ -4,6 +4,7 @@ export const MAX_RAW_INPUT_BYTES = 4096; // Pre-NFKC ceiling to prevent expansio
 export const MAX_POST_CHARS = 500;
 export const MAX_POST_UTF8_BYTES = 2000;
 export const MAX_FUTURE_SKEW_SEC = 5 * 60; // +5 minutes
+const MAX_PAST_AGE_SEC = 30 * 86400; // -30 days
 export const MAX_EVENT_BYTES_DEFAULT = 2048;
 export const MAX_EVENT_BYTES_FOLLOW_LIST = 8192;
 export const MAX_TAGS_DEFAULT = 50;
@@ -127,6 +128,10 @@ export function validateEventEnvelope(
     return { ok: false, reason: 'Event timestamp too far in the future' };
   }
 
+  if (event.created_at < nowSec - MAX_PAST_AGE_SEC) {
+    return { ok: false, reason: 'Event timestamp too old (>30 days)' };
+  }
+
   if (!Array.isArray(event.tags)) {
     return { ok: false, reason: 'Tags must be an array' };
   }
@@ -201,6 +206,10 @@ export function validateEventEnvelope(
     }
     if (event.content.length > 200) {
       return { ok: false, reason: 'Report note too long' };
+    }
+    if (event.content.trim().length > 0) {
+      const check = sanitizePostText(event.content);
+      if (!check.ok) return { ok: false, reason: `Invalid report note: ${check.reason}` };
     }
   }
 

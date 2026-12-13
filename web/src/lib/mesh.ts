@@ -61,6 +61,7 @@ class MeshController {
   private myPubkey?: string;
   private activeRelays: string[] = DEFAULT_NOSTR_RELAYS;
   private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
+  private forceTurnRelay = false;
   private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
 
   constructor() {
@@ -207,6 +208,7 @@ class MeshController {
       settings.useCustomIceServers && settings.customIceServers?.trim()
         ? parseIceServersInput(settings.customIceServers)
         : DEFAULT_ICE_SERVERS;
+    this.forceTurnRelay = Boolean(settings.useCustomIceServers && settings.forceTurnRelay);
 
     await this.joinWotShards();
     void this.syncBotsFromRelays();
@@ -278,11 +280,16 @@ class MeshController {
           ws?.send(JSON.stringify(['REQ', subId, filter]));
         };
         ws.onmessage = (msg) => {
+          const raw = String(msg.data ?? '');
+          if (raw.length > 16_384) return;
           try {
-            const parsed = JSON.parse(String(msg.data));
+            const parsed = JSON.parse(raw);
             if (!Array.isArray(parsed)) return;
             if (parsed[0] === 'EVENT' && parsed[1] === subId && parsed[2]) {
               collected.push(parsed[2] as NostrEvent);
+              if (collected.length >= 200) {
+                finish();
+              }
             } else if (parsed[0] === 'EOSE' && parsed[1] === subId) {
               finish();
             }
@@ -357,11 +364,15 @@ class MeshController {
   public joinShard(shardId: string) {
     if (!this.isLeader || this.rooms.has(shardId)) return;
 
+    const rtcConfig: RTCConfiguration = this.forceTurnRelay
+      ? { iceServers: this.iceServers, iceTransportPolicy: 'relay' }
+      : { iceServers: this.iceServers };
+
     const room = joinRoom(
       {
         appId: APP_ID,
         relayUrls: this.activeRelays,
-        rtcConfig: { iceServers: this.iceServers },
+        rtcConfig,
       },
       shardId
     );

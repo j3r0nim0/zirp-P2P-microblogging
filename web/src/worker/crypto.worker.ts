@@ -44,10 +44,21 @@ async function passesRateLimit(
   const hourAgo = nowSec - 3600;
   const minAgo = nowSec - 60;
 
-  const recentByAuthor = await db.events
-    .where('[pubkey+created_at]')
-    .between([ev.pubkey, dayAgo], [ev.pubkey, nowSec + 600])
-    .toArray();
+  const [byCreated, byReceived] = await Promise.all([
+    db.events
+      .where('[pubkey+created_at]')
+      .between([ev.pubkey, dayAgo], [ev.pubkey, nowSec + 600])
+      .toArray(),
+    db.events
+      .where('[pubkey+received_at]')
+      .between([ev.pubkey, dayAgo], [ev.pubkey, nowSec + 600])
+      .toArray(),
+  ]);
+
+  const seenMap = new Map<string, StoredEvent>();
+  for (const r of byCreated) seenMap.set(r.id, r);
+  for (const r of byReceived) seenMap.set(r.id, r);
+  const recentByAuthor = Array.from(seenMap.values());
 
   if (ev.kind !== 1) {
     const sameKindHour = recentByAuthor.filter(
@@ -109,6 +120,10 @@ function validateRepostPayload(ev: NostrEvent, nowSec: number): boolean {
   try {
     const embedded = JSON.parse(ev.content) as NostrEvent;
     if (embedded.kind !== 1) return false;
+    const eTag = ev.tags.find((t) => t[0] === 'e' && t[1]);
+    if (eTag && eTag[1] !== embedded.id) return false;
+    const pTag = ev.tags.find((t) => t[0] === 'p' && t[1]);
+    if (pTag && pTag[1] !== embedded.pubkey) return false;
     const check = validateEventEnvelope(embedded, nowSec);
     if (!check.ok) return false;
     return verifyEvent(embedded);
@@ -263,7 +278,8 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
   let rejectedCount = 0;
   let peerPenalty = 0;
 
-  for (const ev of events) {
+  const batch = events.slice(0, 100);
+  for (const ev of batch) {
     // 1. Cheap schema, kind allowlist, byte/tag caps, clock skew & text sanitizer
     const envCheck = validateEventEnvelope(ev, nowSec);
     if (!envCheck.ok) {
@@ -343,7 +359,24 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
         continue;
       }
 
-      if (ev.kind === 1) {
+      if (ev.kind === 1985) {
+        const isSubscribedMod = Boolean(await db.mod_packs.get(ev.pubkey));
+        if (!isSubscribedMod) {
+          rejectedCount++;
+          continue;
+        }
+      } else if (ev.kind === 1984) {
+        if (trust.hop === null) {
+          rejectedCount++;
+          continue;
+        }
+      } else if (ev.kind === 3) {
+        const isSelf = Boolean(myPubkey && ev.pubkey === myPubkey);
+        if (!isSelf && trust.hop !== 1) {
+          rejectedCount++;
+          continue;
+        }
+      } else if (ev.kind === 1) {
         if (isBot && !isDirectFollow && !isVouchedBot && !settings.enableBotDiscovery) {
           rejectedCount++;
           continue;

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
@@ -8,7 +9,7 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 /**
  * Post-processes dist-single/index.html so the standalone tweeter.html file
  * has the crypto Web Worker inlined as a Blob URL (allowed by worker-src blob:)
- * and permits its own inlined module script without weakening the hosted CSP.
+ * and uses strict SHA-256 script CSP hashes instead of 'unsafe-inline'.
  */
 function inlineSingleFileWorkerAndCsp(): Plugin {
   return {
@@ -29,7 +30,20 @@ function inlineSingleFileWorkerAndCsp(): Plugin {
         );
       }
 
-      html = html.replace("script-src 'self';", "script-src 'self' 'unsafe-inline';");
+      const hashes: string[] = [];
+      const scriptRe = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+      let match: RegExpExecArray | null;
+      while ((match = scriptRe.exec(html)) !== null) {
+        const body = match[1];
+        if (body && body.length > 0) {
+          const digest = crypto.createHash('sha256').update(body, 'utf8').digest('base64');
+          hashes.push(`'sha256-${digest}'`);
+        }
+      }
+
+      if (hashes.length > 0) {
+        html = html.replace("script-src 'self';", `script-src 'self' ${hashes.join(' ')};`);
+      }
       fs.writeFileSync(htmlPath, html, 'utf8');
     },
   };

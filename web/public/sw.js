@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tweeter-p2p-shell-v1';
+const CACHE_NAME = 'tweeter-p2p-shell-v2';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -7,6 +7,10 @@ const APP_SHELL = [
   '/icon-192.png',
   '/icon-512.png',
 ];
+
+function isAllowlistedAsset(pathname) {
+  return APP_SHELL.includes(pathname) || pathname.startsWith('/assets/');
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -34,7 +38,11 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/@') || url.pathname.startsWith('/src/') || url.pathname.startsWith('/node_modules/')) {
+  if (
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/')
+  ) {
     return;
   }
 
@@ -43,7 +51,13 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (response.ok) {
+          const contentType = response.headers.get('content-type') || '';
+          if (
+            response.ok &&
+            response.type === 'basic' &&
+            contentType.includes('text/html') &&
+            (url.pathname === '/' || url.pathname === '/index.html')
+          ) {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy));
           }
@@ -54,12 +68,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-while-revalidate for static local assets
+  if (!isAllowlistedAsset(url.pathname)) return;
+
+  // Stale-while-revalidate for allowlisted local static assets only
   event.respondWith(
     caches.match(request).then((cached) => {
       const networkFetch = fetch(request)
         .then((response) => {
-          if (response.ok) {
+          if (response.ok && response.type === 'basic') {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
           }

@@ -18,9 +18,9 @@ use std::{
     collections::VecDeque,
     net::SocketAddr,
     sync::{Arc, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{broadcast, RwLock, Semaphore};
+use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
@@ -31,6 +31,7 @@ const MAX_POST_UTF8_BYTES: usize = 2000;
 const MAX_CACHED_EVENTS: usize = 10_000;
 const MAX_CONCURRENT_WS: usize = 32;
 const MAX_POST_BODY_BYTES: usize = 8 * 1024;
+const MAX_POSTS_PER_MIN: usize = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NostrEvent {
@@ -67,6 +68,7 @@ struct SeedState {
     cache: RwLock<VecDeque<NostrEvent>>,
     tx: broadcast::Sender<NostrEvent>,
     ws_semaphore: Arc<Semaphore>,
+    post_timestamps: Mutex<VecDeque<Instant>>,
 }
 
 /// Constant-time byte comparison for Bearer token verification.
@@ -284,7 +286,12 @@ async fn relay_publisher_loop(
                         frame = read.next() => {
                             match frame {
                                 Some(Ok(TungsteniteMessage::Text(txt))) => {
-                                    info!("Relay {relay_url} <- {txt}");
+                                    let safe: String = txt
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(240)
+                                        .collect();
+                                    info!("Relay {relay_url} <- {safe}");
                                 }
                                 Some(Ok(TungsteniteMessage::Ping(payload))) => {
                                     if write.send(TungsteniteMessage::Pong(payload)).await.is_err() {
@@ -364,6 +371,21 @@ async fn publish_bot_post(
     Json(payload): Json<BotPostRequest>,
 ) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
     require_auth(&headers, &state.api_token)?;
+    {
+        let mut times = state.post_timestamps.lock().await;
+        let now = Instant::now();
+        while let Some(&front) = times.front() {
+            if now.duration_since(front) >= Duration::from_secs(60) {
+                times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if times.len() >= MAX_POSTS_PER_MIN {
+            return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded (max 30 posts/min)"));
+        }
+        times.push_back(now);
+    }
     let clean = sanitize_text(&payload.content).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let event = sign_bot_event(&state, clean)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -393,8 +415,7 @@ async fn ws_events(
 ) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
     require_auth(&headers, &state.api_token)?;
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let host_part = origin.split("://").nth(1).unwrap_or("");
-        if !host_part.starts_with("127.0.0.1:") && !host_part.starts_with("localhost:") {
+        if origin != "http://127.0.0.1:8787" && origin != "http://localhost:8787" {
             return Err((StatusCode::FORBIDDEN, "Invalid WebSocket Origin"));
         }
     }
@@ -469,6 +490,7 @@ async fn main() {
         cache: RwLock::new(VecDeque::with_capacity(1024)),
         tx,
         ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
+        post_timestamps: Mutex::new(VecDeque::with_capacity(MAX_POSTS_PER_MIN)),
     });
 
     if let Ok(profile_ev) = build_bot_profile_event(&state) {
@@ -480,7 +502,11 @@ async fn main() {
         for relay in relays_raw
             .split(',')
             .map(str::trim)
-            .filter(|r| r.starts_with("wss://") || r.starts_with("ws://"))
+            .filter(|r| {
+                r.starts_with("wss://")
+                    || r.starts_with("ws://127.0.0.1")
+                    || r.starts_with("ws://localhost")
+            })
         {
             let rx = state.tx.subscribe();
             tokio::spawn(relay_publisher_loop(relay.to_string(), profile_ev.clone(), rx));
@@ -526,6 +552,7 @@ mod tests {
             cache: RwLock::new(VecDeque::new()),
             tx,
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
+            post_timestamps: Mutex::new(VecDeque::new()),
         }
     }
 

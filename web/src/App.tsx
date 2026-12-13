@@ -206,6 +206,7 @@ export default function App() {
   function closeKeyModal() {
     setShowKeyModal(false);
     setExportedNsec(null);
+    setImportNsecInput('');
     setConfirmRestoreNsec(false);
     setPurgeStep(0);
     profileTriggerRef.current?.focus();
@@ -350,6 +351,9 @@ export default function App() {
     if (await safeCopy(exportedNsec)) {
       setNsecCopied(true);
       setTimeout(() => setNsecCopied(false), 1500);
+      setTimeout(() => {
+        void navigator.clipboard.writeText('').catch(() => {});
+      }, 45_000);
     }
   }
 
@@ -401,6 +405,8 @@ export default function App() {
     setPurgeStep(0);
     setDevicePurged(true);
   }
+
+  const isFramed = typeof window !== 'undefined' && window.top !== window.self;
 
   if (devicePurged) {
     return (
@@ -542,8 +548,8 @@ export default function App() {
             </div>
           )}
 
-        {/* Safe Follow Confirmation Banner */}
-        {pendingFollowPubkey && (
+        {/* Safe Follow Confirmation Banner (disabled inside frames) */}
+        {!isFramed && pendingFollowPubkey && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
             <span>
               Confirm adding{' '}
@@ -976,8 +982,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Identity & Profile Modal */}
-      {showKeyModal && identity && (
+      {/* Identity & Profile Modal (disabled inside frames) */}
+      {!isFramed && showKeyModal && identity && (
         <div
           className="fixed inset-0 z-40 flex items-end justify-center bg-black/75 p-0 sm:items-center sm:p-4"
           onClick={closeKeyModal}

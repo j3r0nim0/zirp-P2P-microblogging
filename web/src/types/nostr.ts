@@ -71,6 +71,7 @@ export interface AppSettings {
   useWsRelayFallback: boolean;
   customIceServers: string;
   useCustomIceServers: boolean;
+  forceTurnRelay?: boolean;
   welcomeBotSeeded?: boolean;
   ipNoticeDismissed?: boolean;
 }
@@ -90,6 +91,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   useWsRelayFallback: false,
   customIceServers: '',
   useCustomIceServers: false,
+  forceTurnRelay: false,
   welcomeBotSeeded: false,
   ipNoticeDismissed: false,
 };

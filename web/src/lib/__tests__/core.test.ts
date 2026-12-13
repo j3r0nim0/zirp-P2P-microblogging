@@ -75,6 +75,9 @@ describe('sanitizer: validateEventEnvelope', () => {
     const futureTs = Math.floor(Date.now() / 1000) + 5 * 60 + 15;
     expect(validateEventEnvelope(createValidEnvelope({ created_at: futureTs })).ok).toBe(false);
 
+    const staleTs = Math.floor(Date.now() / 1000) - 31 * 86400;
+    expect(validateEventEnvelope(createValidEnvelope({ created_at: staleTs })).ok).toBe(false);
+
     expect(
       validateEventEnvelope(createValidEnvelope({ kind: 0, content: '{malformed json' })).ok
     ).toBe(false);

@@ -277,10 +277,25 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
               />
             </label>
             <p className="mt-1 text-[11px] text-zinc-500">
-              Default uses {DEFAULT_ICE_SERVERS.length} global/APAC STUN servers (Cloudflare,
-              MiWiFi, QQ, Nextcloud, Google). Add one entry per line (optionally{' '}
+              Default uses {DEFAULT_ICE_SERVERS.length} global STUN servers (Cloudflare,
+              Nextcloud, Google). Add one entry per line (optionally{' '}
               <span className="font-mono">turns:host:443 | user | pass</span> for CGNAT/TCP fallback).
             </p>
+            <label className="mt-2 flex cursor-pointer items-center justify-between gap-3 py-1">
+              <span className="text-zinc-300">
+                Force TURN relay only (hide local/public IP from peers)
+              </span>
+              <input
+                type="checkbox"
+                disabled={!settings.useCustomIceServers}
+                checked={Boolean(settings.forceTurnRelay)}
+                onChange={(e) => {
+                  void updateSettings({ forceTurnRelay: e.target.checked });
+                  setIceSavedMsg('Reload tab to apply ICE transport policy.');
+                }}
+                className="h-4 w-4 accent-sky-500 disabled:opacity-40"
+              />
+            </label>
             <textarea
               rows={3}
               value={iceInput}

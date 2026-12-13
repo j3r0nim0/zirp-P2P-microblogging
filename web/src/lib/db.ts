@@ -82,6 +82,19 @@ export class TweeterDB extends Dexie {
       mod_packs: 'pubkey',
       settings: 'id',
     });
+    this.version(2).stores({
+      events:
+        'id, pubkey, kind, created_at, received_at, [pubkey+created_at], [pubkey+received_at], is_bot, reply_to, repost_of',
+      profiles: 'pubkey, bot, operator, updated_at',
+      follows: 'id, follower, target, hop, marker',
+      blacklist: 'key, type',
+      peer_scores: 'peerId, score, lastSeen',
+      keystore: 'id',
+      reports: 'id, reporter, targetPubkey, targetEventId, category',
+      mod_labels: 'id, moderator, targetPubkey, namespace, label',
+      mod_packs: 'pubkey',
+      settings: 'id',
+    });
   }
 }
 
@@ -195,6 +208,46 @@ export async function runLruEviction(myPubkey?: string): Promise<number> {
     if (toDelete.length > 0) {
       await db.events.bulkDelete(toDelete);
       evicted += toDelete.length;
+    }
+  }
+
+  // 3. Prune stale peer scores, old reports/mod_labels, and unreferenced profiles
+  const stalePeerMs = Date.now() - 7 * 86400 * 1000;
+  const stalePeers = await db.peer_scores.where('lastSeen').below(stalePeerMs).primaryKeys();
+  if (stalePeers.length > 0) {
+    await db.peer_scores.bulkDelete(stalePeers);
+  }
+
+  const allModPacks = new Set((await db.mod_packs.toArray()).map((m) => m.pubkey));
+  const staleLabels = await db.mod_labels
+    .filter((l) => !allModPacks.has(l.moderator) && l.created_at < cutoffSec)
+    .primaryKeys();
+  if (staleLabels.length > 0) {
+    await db.mod_labels.bulkDelete(staleLabels);
+  }
+
+  const staleReports = await db.reports
+    .filter((r) => r.created_at < cutoffSec && !pinnedPubkeys.has(r.reporter))
+    .primaryKeys();
+  if (staleReports.length > 0) {
+    await db.reports.bulkDelete(staleReports);
+  }
+
+  const profileCount = await db.profiles.count();
+  if (profileCount > 2000) {
+    const allFollowTargets = new Set((await db.follows.toArray()).map((f) => f.target));
+    const oldestProfiles = await db.profiles.orderBy('updated_at').toArray();
+    const toDeleteProfiles: string[] = [];
+    let remaining = profileCount;
+    for (const p of oldestProfiles) {
+      if (remaining <= 2000) break;
+      if (!pinnedPubkeys.has(p.pubkey) && !allFollowTargets.has(p.pubkey) && !p.bot) {
+        toDeleteProfiles.push(p.pubkey);
+        remaining--;
+      }
+    }
+    if (toDeleteProfiles.length > 0) {
+      await db.profiles.bulkDelete(toDeleteProfiles);
     }
   }
 
