@@ -21,7 +21,12 @@ import { PostCard } from './components/PostCard';
 import { db, getSettings } from './lib/db';
 import { formatHandle, shortKey } from './lib/handles';
 import { assessPubkey } from './lib/heuristics';
-import { exportLocalNsec, loadOrCreateIdentity, type ActiveIdentity } from './lib/keystore';
+import {
+  exportLocalNsec,
+  importLocalNsec,
+  loadOrCreateIdentity,
+  type ActiveIdentity,
+} from './lib/keystore';
 import { mesh } from './lib/mesh';
 import { MAX_POST_CHARS, sanitizePostText } from './lib/sanitizer';
 import { getAuthorShard } from './lib/shards';
@@ -59,6 +64,9 @@ export default function App() {
   // Modals & Inputs
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [exportedNsec, setExportedNsec] = useState<string | null>(null);
+  const [importNsecInput, setImportNsecInput] = useState('');
+  const [importNsecError, setImportNsecError] = useState<string | null>(null);
+  const [importNsecDone, setImportNsecDone] = useState(false);
   const [copied, setCopied] = useState(false);
   const [followInput, setFollowInput] = useState('');
   const [profileName, setProfileName] = useState('');
@@ -244,6 +252,23 @@ export default function App() {
   async function handleRevealNsec() {
     const nsec = await exportLocalNsec();
     setExportedNsec(nsec);
+  }
+
+  async function handleImportNsec(e: React.FormEvent) {
+    e.preventDefault();
+    setImportNsecError(null);
+    setImportNsecDone(false);
+    try {
+      const restored = await importLocalNsec(importNsecInput);
+      setIdentity(restored);
+      mesh.setMyPubkey(restored.pubkey);
+      setExportedNsec(null);
+      setImportNsecInput('');
+      setImportNsecDone(true);
+      setTimeout(() => setImportNsecDone(false), 3000);
+    } catch (err) {
+      setImportNsecError(err instanceof Error ? err.message : 'Failed to import nsec');
+    }
   }
 
   async function handleCopyFollowLink() {
@@ -518,7 +543,7 @@ export default function App() {
             </div>
 
             {identity.mode === 'local-webcrypto' && (
-              <div className="mt-4">
+              <div className="mt-4 space-y-3 border-t border-zinc-800 pt-4">
                 {exportedNsec ? (
                   <div>
                     <label className="text-xs text-amber-400">Secret Key (nsec — keep private!)</label>
@@ -535,6 +560,35 @@ export default function App() {
                     Reveal Backup Secret Key (nsec)
                   </button>
                 )}
+
+                <form onSubmit={handleImportNsec} className="space-y-2">
+                  <label className="block text-xs text-zinc-400">
+                    Restore Account (Import nsec1… or 64-hex key)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={importNsecInput}
+                      onChange={(e) => setImportNsecInput(e.target.value)}
+                      placeholder="nsec1..."
+                      autoComplete="off"
+                      className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!importNsecInput.trim()}
+                      className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+                    >
+                      Restore
+                    </button>
+                  </div>
+                  {importNsecError && <p className="text-xs text-rose-400">{importNsecError}</p>}
+                  {importNsecDone && (
+                    <p className="text-xs text-emerald-400">
+                      Account restored! Your restored pubkey is now active.
+                    </p>
+                  )}
+                </form>
               </div>
             )}
 

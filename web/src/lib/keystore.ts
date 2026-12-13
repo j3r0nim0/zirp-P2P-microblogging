@@ -10,6 +10,46 @@ export interface ActiveIdentity {
 }
 
 /**
+ * Encrypts `sk` with a non-extractable Web Crypto AES-GCM key in IndexedDB
+ * and zeroes the plaintext secret key bytes before returning.
+ */
+async function saveEncryptedSecretKey(sk: Uint8Array): Promise<ActiveIdentity> {
+  try {
+    const pubkey = getPublicKey(sk);
+
+    const wrappingKey = await crypto.subtle.generateKey(
+      { name: 'AES-GCM', length: 256 },
+      false, // non-extractable
+      ['encrypt', 'decrypt']
+    );
+
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      wrappingKey,
+      sk.buffer as ArrayBuffer
+    );
+
+    await db.keystore.put({
+      id: PRIMARY_KEY_ID,
+      wrappingKey,
+      iv,
+      ciphertext,
+      pubkey,
+      createdAt: Math.floor(Date.now() / 1000),
+    });
+
+    return {
+      pubkey,
+      npub: nip19.npubEncode(pubkey),
+      mode: 'local-webcrypto',
+    };
+  } finally {
+    sk.fill(0);
+  }
+}
+
+/**
  * Generates or loads a local secp256k1 keypair encrypted at rest in IndexedDB
  * using a non-extractable Web Crypto AES-GCM key (zero localStorage usage).
  */
@@ -32,40 +72,36 @@ export async function loadOrCreateIdentity(preferNip07 = false): Promise<ActiveI
     };
   }
 
-  const sk = generateSecretKey();
-  const pubkey = getPublicKey(sk);
+  return saveEncryptedSecretKey(generateSecretKey());
+}
 
-  // Non-extractable AES-GCM wrapping key stored in IndexedDB structured clone
-  const wrappingKey = await crypto.subtle.generateKey(
-    { name: 'AES-GCM', length: 256 },
-    false, // non-extractable
-    ['encrypt', 'decrypt']
-  );
+/**
+ * Imports an existing `nsec1...` (or 64-char hex) secret key, encrypting it
+ * into IndexedDB and replacing the active local identity.
+ */
+export async function importLocalNsec(rawInput: string): Promise<ActiveIdentity> {
+  const trimmed = rawInput.trim();
+  let sk: Uint8Array | null = null;
 
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    wrappingKey,
-    sk.buffer as ArrayBuffer
-  );
+  if (/^[0-9a-f]{64}$/i.test(trimmed)) {
+    sk = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      sk[i] = parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
+    }
+  } else {
+    let decoded;
+    try {
+      decoded = nip19.decode(trimmed);
+    } catch {
+      throw new Error('Invalid nsec key format');
+    }
+    if (decoded.type !== 'nsec' || !(decoded.data instanceof Uint8Array) || decoded.data.length !== 32) {
+      throw new Error('Expected a valid nsec1… secret key');
+    }
+    sk = new Uint8Array(decoded.data);
+  }
 
-  // Zero plaintext secret key bytes immediately
-  sk.fill(0);
-
-  await db.keystore.put({
-    id: PRIMARY_KEY_ID,
-    wrappingKey,
-    iv,
-    ciphertext,
-    pubkey,
-    createdAt: Math.floor(Date.now() / 1000),
-  });
-
-  return {
-    pubkey,
-    npub: nip19.npubEncode(pubkey),
-    mode: 'local-webcrypto',
-  };
+  return saveEncryptedSecretKey(sk);
 }
 
 /**
