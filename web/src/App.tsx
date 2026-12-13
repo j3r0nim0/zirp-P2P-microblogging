@@ -6,6 +6,7 @@ import {
   Check,
   Copy,
   HelpCircle,
+  Home,
   KeyRound,
   Radio,
   Send,
@@ -336,36 +337,9 @@ export default function App() {
               : 'Loading…'}
           </button>
         </div>
-
-        {/* Navigation Tabs */}
-        <nav className="mx-auto flex max-w-2xl border-t border-zinc-900 text-xs font-medium">
-          {(
-            [
-              { key: 'home', label: 'Home' },
-              { key: 'following', label: `Following (${followedSet.size})`, icon: Users },
-              { key: 'bots', label: `Bots (${discoveredBots.length})`, icon: Bot },
-              { key: 'moderation', label: 'Moderation', icon: Shield },
-              { key: 'about', label: 'About / FAQ', icon: HelpCircle },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => setTab(item.key)}
-              className={`flex flex-1 items-center justify-center gap-1.5 border-b-2 py-2.5 transition ${
-                tab === item.key
-                  ? 'border-sky-400 text-zinc-100'
-                  : 'border-transparent text-zinc-500 hover:text-zinc-300'
-              }`}
-            >
-              {'icon' in item && <item.icon className="h-3.5 w-3.5" />}
-              {item.label}
-            </button>
-          ))}
-        </nav>
       </header>
 
-      <main className="mx-auto min-h-[calc(100vh-98px)] max-w-2xl border-x border-zinc-800/70">
+      <main className="mx-auto min-h-[calc(100vh-52px)] max-w-2xl border-x border-zinc-800/70 pb-20">
         {/* First-Run WebRTC IP Privacy Notice */}
         {!settings.ipNoticeDismissed && (
           <div className="flex items-start justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
@@ -562,10 +536,42 @@ export default function App() {
         {tab === 'about' && <AboutFaqTab />}
       </main>
 
+      {/* Mobile-Centric Bottom Navigation Bar */}
+      <nav
+        aria-label="Primary"
+        className="fixed inset-x-0 bottom-0 z-20 border-t border-zinc-800/80 bg-zinc-950/95 backdrop-blur pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="mx-auto flex max-w-2xl text-[11px] font-medium">
+          {(
+            [
+              { key: 'home', label: 'Home', icon: Home },
+              { key: 'following', label: `Following (${followedSet.size})`, icon: Users },
+              { key: 'bots', label: `Bots (${discoveredBots.length})`, icon: Bot },
+              { key: 'moderation', label: 'Safety', icon: Shield },
+              { key: 'about', label: 'About', icon: HelpCircle },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setTab(item.key)}
+              className={`flex flex-1 flex-col items-center justify-center gap-0.5 border-t-2 py-2 transition ${
+                tab === item.key
+                  ? 'border-sky-400 text-sky-400'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-300'
+              }`}
+            >
+              <item.icon className="h-4 w-4" />
+              <span className="truncate">{item.label}</span>
+            </button>
+          ))}
+        </div>
+      </nav>
+
       {/* Identity & Profile Modal */}
       {showKeyModal && identity && (
         <div
-          className="fixed inset-0 z-20 flex items-center justify-center bg-black/75 p-4"
+          className="fixed inset-0 z-30 flex items-center justify-center bg-black/75 p-4"
           onClick={() => {
             setShowKeyModal(false);
             setExportedNsec(null);
