@@ -11,7 +11,10 @@ import {
   subscribeModPack,
   unsubscribeModPack,
 } from '../lib/moderation';
-import { DEFAULT_ICE_SERVERS, parseIceServersInput } from '../lib/shards';
+import {
+  APAC_BACKUP_ICE_SERVERS_TEXT,
+  parseIceServersInput,
+} from '../lib/shards';
 import type { AppSettings } from '../types/nostr';
 
 interface ModerationTabProps {
@@ -300,8 +303,9 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
               />
             </label>
             <p className="mt-1 text-[11px] text-zinc-500">
-              Default uses {DEFAULT_ICE_SERVERS.length} global STUN servers (Cloudflare,
-              Nextcloud, Google). Add one entry per line (optionally{' '}
+              ICE pings are sent to every configured STUN/TURN provider (including the default
+              Cloudflare, Nextcloud, and Google STUN servers), exposing your public IP to them. Add
+              one entry per line (optionally{' '}
               <span className="font-mono">turns:host:443 | user | pass</span> for CGNAT/TCP fallback).
             </p>
             <label className="mt-2 flex cursor-pointer items-center justify-between gap-3 py-1">
@@ -341,6 +345,20 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
                 className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
               >
                 Save ICE Servers
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIceInput(APAC_BACKUP_ICE_SERVERS_TEXT);
+                  void updateSettings({
+                    customIceServers: APAC_BACKUP_ICE_SERVERS_TEXT,
+                    useCustomIceServers: true,
+                  });
+                  setIceSavedMsg('Loaded APAC / China backup STUN preset. Reload tab to apply.');
+                }}
+                className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+              >
+                Load APAC / China Backup
               </button>
               <button
                 type="button"

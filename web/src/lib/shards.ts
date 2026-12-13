@@ -13,6 +13,14 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
 ];
 
+export const APAC_BACKUP_ICE_SERVERS_TEXT = [
+  '# APAC / China backup STUN servers (for regions where Google STUN is blocked)',
+  'stun:stun.cloudflare.com:3478',
+  'stun:stun.nextcloud.com:443',
+  'stun:stun.miwifi.com:3478',
+  'stun:stun.qq.com:3478',
+].join('\n');
+
 const ICE_URL_RE = /^(?:stuns?|turns?):[^\s|]+$/i;
 
 /**

@@ -3,6 +3,7 @@ import { sanitizePostText, validateEventEnvelope } from '../sanitizer';
 import { countLeadingZeroBits, mineNip13Nonce } from '../pow';
 import { computeFingerprint, buildRanges, diffRanges } from '../negentropy';
 import {
+  APAC_BACKUP_ICE_SERVERS_TEXT,
   DEFAULT_ICE_SERVERS,
   DEFAULT_SHARD_COUNT,
   buildRelaySyncFilters,
@@ -192,6 +193,16 @@ describe('shards: parseIceServersInput', () => {
   it('falls back to DEFAULT_ICE_SERVERS when input is empty or invalid', () => {
     expect(parseIceServersInput('')).toEqual(DEFAULT_ICE_SERVERS);
     expect(parseIceServersInput('https://bad.example')).toEqual(DEFAULT_ICE_SERVERS);
+  });
+
+  it('parses APAC_BACKUP_ICE_SERVERS_TEXT into 4 backup STUN entries', () => {
+    const parsed = parseIceServersInput(APAC_BACKUP_ICE_SERVERS_TEXT);
+    expect(parsed).toEqual([
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun.nextcloud.com:443' },
+      { urls: 'stun:stun.miwifi.com:3478' },
+      { urls: 'stun:stun.qq.com:3478' },
+    ]);
   });
 });
 
