@@ -426,6 +426,7 @@ async fn handle_ws(
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Generate or load secp256k1 signing key
     let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
