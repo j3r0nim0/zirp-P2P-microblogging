@@ -19,6 +19,7 @@ import { BotsTab } from './components/BotsTab';
 import { ModerationTab } from './components/ModerationTab';
 import { PostCard } from './components/PostCard';
 import { db, getSettings } from './lib/db';
+import { formatHandle, shortKey } from './lib/handles';
 import { assessPubkey } from './lib/heuristics';
 import { exportLocalNsec, loadOrCreateIdentity, type ActiveIdentity } from './lib/keystore';
 import { mesh } from './lib/mesh';
@@ -27,10 +28,6 @@ import { getAuthorShard } from './lib/shards';
 import { DEFAULT_SETTINGS, type MeshStatus, type ProfileMetadata } from './types/nostr';
 
 type TabKey = 'home' | 'following' | 'bots' | 'moderation' | 'about';
-
-function shortKey(pubkey: string): string {
-  return `${pubkey.slice(0, 8)}…${pubkey.slice(-6)}`;
-}
 
 function decodePubkeyInput(raw: string): string | null {
   const trimmed = raw.trim();
@@ -278,7 +275,7 @@ export default function App() {
           >
             <KeyRound className="h-3.5 w-3.5 text-sky-400" />
             {identity
-              ? profilesMap.get(identity.pubkey)?.name || shortKey(identity.pubkey)
+              ? formatHandle(profilesMap.get(identity.pubkey)?.name, identity.pubkey)
               : 'Loading…'}
           </button>
         </div>

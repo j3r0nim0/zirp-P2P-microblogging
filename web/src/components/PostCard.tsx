@@ -12,6 +12,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { db } from '../lib/db';
+import { formatHandle, shortKey } from '../lib/handles';
 import { assessPubkey, type TrustAssessment } from '../lib/heuristics';
 import type { ActiveIdentity } from '../lib/keystore';
 import { mesh } from '../lib/mesh';
@@ -24,10 +25,6 @@ interface PostCardProps {
   profile?: ProfileMetadata;
   isFollowing: boolean;
   profilesMap: Map<string, ProfileMetadata>;
-}
-
-function shortKey(pubkey: string): string {
-  return `${pubkey.slice(0, 8)}…${pubkey.slice(-6)}`;
 }
 
 function formatTime(unixSec: number): string {
@@ -79,7 +76,7 @@ export function PostCard({
   }
 
   const isMe = identity?.pubkey === post.pubkey;
-  const authorLabel = profile?.name?.trim() || shortKey(post.pubkey);
+  const authorLabel = formatHandle(profile?.name, post.pubkey);
   const operatorProfile = trust?.verifiedOperator
     ? profilesMap.get(trust.verifiedOperator)
     : undefined;
@@ -155,7 +152,7 @@ export function PostCard({
           {trust?.verifiedOperator && (
             <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
               <ShieldCheck className="h-3 w-3" />
-              Operated by @{operatorProfile?.name || shortKey(trust.verifiedOperator)}
+              Operated by @{formatHandle(operatorProfile?.name, trust.verifiedOperator)}
             </span>
           )}
 
@@ -293,7 +290,7 @@ export function PostCard({
                   <li key={reply.id} className="rounded-lg bg-zinc-900/60 px-3 py-2">
                     <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
                       <span className="font-medium text-zinc-200">
-                        {rProf?.name || shortKey(reply.pubkey)}
+                        {formatHandle(rProf?.name, reply.pubkey)}
                       </span>
                       <span>·</span>
                       <span>{formatTime(reply.created_at)}</span>

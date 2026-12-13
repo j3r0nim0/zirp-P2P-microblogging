@@ -3,6 +3,7 @@ import { sanitizePostText, validateEventEnvelope } from '../sanitizer';
 import { countLeadingZeroBits, mineNip13Nonce } from '../pow';
 import { computeFingerprint, buildRanges, diffRanges } from '../negentropy';
 import { DEFAULT_ICE_SERVERS, parseIceServersInput } from '../shards';
+import { formatHandle, shortKey } from '../handles';
 import type { NostrEvent } from '../../types/nostr';
 
 function createValidEnvelope(overrides: Partial<NostrEvent> = {}): NostrEvent {
@@ -161,5 +162,19 @@ describe('shards: parseIceServersInput', () => {
   it('falls back to DEFAULT_ICE_SERVERS when input is empty or invalid', () => {
     expect(parseIceServersInput('')).toEqual(DEFAULT_ICE_SERVERS);
     expect(parseIceServersInput('https://bad.example')).toEqual(DEFAULT_ICE_SERVERS);
+  });
+});
+
+describe('handles: formatHandle', () => {
+  const pubkey = 'a'.repeat(58) + '073f74';
+
+  it('appends the verified last 6 pubkey chars and strips spoofed suffixes', () => {
+    expect(formatHandle('alice', pubkey)).toBe('alice_073f74');
+    expect(formatHandle('alice_deadbe', pubkey)).toBe('alice_073f74');
+  });
+
+  it('falls back to shortKey when display name is blank', () => {
+    expect(formatHandle(undefined, pubkey)).toBe(shortKey(pubkey));
+    expect(formatHandle('   ', pubkey)).toBe(shortKey(pubkey));
   });
 });

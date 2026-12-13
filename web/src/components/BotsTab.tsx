@@ -1,4 +1,5 @@
 import { Bot, UserMinus, UserPlus } from 'lucide-react';
+import { formatHandle, shortKey } from '../lib/handles';
 import type { ActiveIdentity } from '../lib/keystore';
 import { mesh } from '../lib/mesh';
 import type { ProfileMetadata } from '../types/nostr';
@@ -7,10 +8,6 @@ interface BotsTabProps {
   bots: ProfileMetadata[];
   followedSet: Set<string>;
   identity: ActiveIdentity | null;
-}
-
-function shortKey(pubkey: string): string {
-  return `${pubkey.slice(0, 8)}…${pubkey.slice(-6)}`;
 }
 
 export function BotsTab({ bots, followedSet, identity }: BotsTabProps) {
@@ -39,7 +36,7 @@ export function BotsTab({ bots, followedSet, identity }: BotsTabProps) {
                   <div className="flex items-center gap-2">
                     <Bot className="h-4 w-4 text-amber-400" />
                     <span className="text-sm font-semibold text-zinc-100">
-                      {bot.name || shortKey(bot.pubkey)}
+                      {formatHandle(bot.name, bot.pubkey)}
                     </span>
                     <span className="font-mono text-xs text-zinc-500">{shortKey(bot.pubkey)}</span>
                   </div>
