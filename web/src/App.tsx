@@ -5,6 +5,7 @@ import {
   Bot,
   Check,
   Copy,
+  HelpCircle,
   KeyRound,
   Radio,
   Send,
@@ -13,6 +14,7 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
+import { AboutFaqTab } from './components/AboutFaqTab';
 import { BotsTab } from './components/BotsTab';
 import { ModerationTab } from './components/ModerationTab';
 import { PostCard } from './components/PostCard';
@@ -24,7 +26,7 @@ import { MAX_POST_CHARS, sanitizePostText } from './lib/sanitizer';
 import { getAuthorShard } from './lib/shards';
 import { DEFAULT_SETTINGS, type MeshStatus, type ProfileMetadata } from './types/nostr';
 
-type TabKey = 'home' | 'following' | 'bots' | 'moderation';
+type TabKey = 'home' | 'following' | 'bots' | 'moderation' | 'about';
 
 function shortKey(pubkey: string): string {
   return `${pubkey.slice(0, 8)}…${pubkey.slice(-6)}`;
@@ -289,6 +291,7 @@ export default function App() {
               { key: 'following', label: `Following (${followedSet.size})`, icon: Users },
               { key: 'bots', label: `Bots (${discoveredBots.length})`, icon: Bot },
               { key: 'moderation', label: 'Moderation', icon: Shield },
+              { key: 'about', label: 'About / FAQ', icon: HelpCircle },
             ] as const
           ).map((item) => (
             <button
@@ -442,6 +445,8 @@ export default function App() {
         )}
 
         {tab === 'moderation' && <ModerationTab settings={settings} identity={identity} />}
+
+        {tab === 'about' && <AboutFaqTab />}
       </main>
 
       {/* Identity & Profile Modal */}
