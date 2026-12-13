@@ -11,7 +11,7 @@ import {
   UserMinus,
   UserPlus,
 } from 'lucide-react';
-import { db } from '../lib/db';
+import { db, getSettings } from '../lib/db';
 import { Avatar } from './Avatar';
 import { formatHandle, shortKey } from '../lib/handles';
 import { assessPubkey, type TrustAssessment } from '../lib/heuristics';
@@ -75,12 +75,34 @@ export function PostCard({
   }, [showReportMenu]);
 
   const replies = useLiveQuery(
-    () =>
-      db.events
-        .where('reply_to')
-        .equals(post.id)
-        .sortBy('created_at'),
-    [post.id],
+    async () => {
+      const [rawReplies, settings, blacklist, myFollows, twoHop] = await Promise.all([
+        db.events.where('reply_to').equals(post.id).sortBy('created_at'),
+        getSettings(),
+        db.blacklist.toArray(),
+        identity?.pubkey ? db.follows.where('follower').equals(identity.pubkey).toArray() : [],
+        db.follows.where('hop').equals(2).toArray(),
+      ]);
+
+      const blockedKeys = new Set(blacklist.map((b) => b.key));
+      const oneHopSet = new Set(myFollows.map((f) => f.target));
+      const twoHopSet = new Set(twoHop.map((f) => f.target));
+      const visible: StoredEvent[] = [];
+
+      for (const reply of rawReplies) {
+        if (blockedKeys.has(reply.pubkey) || blockedKeys.has(reply.id)) continue;
+        const isSelf = reply.pubkey === identity?.pubkey;
+        const isFollowed = isSelf || oneHopSet.has(reply.pubkey);
+        if (!isFollowed && !twoHopSet.has(reply.pubkey)) continue;
+        if (reply.is_bot && settings.hideUnfollowedBots && !isFollowed) continue;
+        const assessment = await assessPubkey(reply.pubkey, identity?.pubkey);
+        if (!assessment.isQuarantined) {
+          visible.push(reply);
+        }
+      }
+      return visible;
+    },
+    [post.id, identity?.pubkey],
     []
   );
 

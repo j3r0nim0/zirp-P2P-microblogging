@@ -77,6 +77,7 @@ struct SeedState {
     tx: broadcast::Sender<NostrEvent>,
     ws_semaphore: Arc<Semaphore>,
     post_timestamps: Mutex<VecDeque<Instant>>,
+    listen_port: u16,
 }
 
 /// Constant-time byte comparison for Bearer token verification.
@@ -92,7 +93,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Rejects missing, duplicate, or non-localhost Host headers (blocks DNS rebinding).
-fn validate_local_host(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+fn validate_local_host(headers: &HeaderMap, port: u16) -> Result<(), (StatusCode, &'static str)> {
     let hosts: Vec<&str> = headers
         .get_all("host")
         .iter()
@@ -101,7 +102,9 @@ fn validate_local_host(headers: &HeaderMap) -> Result<(), (StatusCode, &'static 
     if hosts.len() != 1 {
         return Err((StatusCode::BAD_REQUEST, "Exactly one Host header is required"));
     }
-    if hosts[0] == "127.0.0.1:8787" || hosts[0] == "localhost:8787" {
+    let allowed_ip = format!("127.0.0.1:{port}");
+    let allowed_name = format!("localhost:{port}");
+    if hosts[0] == allowed_ip || hosts[0] == allowed_name {
         Ok(())
     } else {
         Err((StatusCode::FORBIDDEN, "Invalid Host header (localhost only)"))
@@ -109,8 +112,12 @@ fn validate_local_host(headers: &HeaderMap) -> Result<(), (StatusCode, &'static 
 }
 
 /// Requires `Authorization: Bearer <token>` plus strict localhost Host check.
-fn require_auth(headers: &HeaderMap, expected_token: &str) -> Result<(), (StatusCode, &'static str)> {
-    validate_local_host(headers)?;
+fn require_auth(
+    headers: &HeaderMap,
+    expected_token: &str,
+    port: u16,
+) -> Result<(), (StatusCode, &'static str)> {
+    validate_local_host(headers, port)?;
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -147,13 +154,14 @@ fn has_forbidden_control_chars(s: &str) -> bool {
                 | '\u{000C}'
                 | '\u{000E}'..='\u{001F}'
                 | '\u{007F}'..='\u{009F}'
-                | '\u{200B}'
-                | '\u{200C}'
-                | '\u{200E}'
-                | '\u{200F}'
+                | '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
         )
     })
 }
@@ -163,7 +171,8 @@ fn sanitize_text(raw: &str) -> Result<String, &'static str> {
     if raw.len() > MAX_RAW_INPUT_BYTES {
         return Err("Raw input exceeds 4096 byte limit");
     }
-    let normalized: String = raw.nfkc().collect::<String>().trim().to_string();
+    let unix_lines = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized: String = unix_lines.nfkc().collect::<String>().trim().to_string();
     if normalized.is_empty() {
         return Err("Post cannot be empty");
     }
@@ -369,7 +378,7 @@ async fn dashboard(
     headers: HeaderMap,
     State(state): State<Arc<SeedState>>,
 ) -> Result<Html<String>, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
+    require_auth(&headers, &state.api_token, state.listen_port)?;
     let count = state.cache.read().await.len();
     let html = format!(
         r#"<!doctype html>
@@ -399,8 +408,11 @@ async fn dashboard(
     Ok(Html(html))
 }
 
-async fn health(headers: HeaderMap) -> Result<Json<HealthResponse>, (StatusCode, &'static str)> {
-    validate_local_host(&headers)?;
+async fn health(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+) -> Result<Json<HealthResponse>, (StatusCode, &'static str)> {
+    validate_local_host(&headers, state.listen_port)?;
     Ok(Json(HealthResponse { status: "ok" }))
 }
 
@@ -408,7 +420,7 @@ async fn list_events(
     headers: HeaderMap,
     State(state): State<Arc<SeedState>>,
 ) -> Result<Json<Vec<NostrEvent>>, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
+    require_auth(&headers, &state.api_token, state.listen_port)?;
     let cache = state.cache.read().await;
     let items: Vec<NostrEvent> = cache.iter().rev().take(100).cloned().collect();
     Ok(Json(items))
@@ -455,7 +467,7 @@ async fn publish_bot_post(
     State(state): State<Arc<SeedState>>,
     Json(payload): Json<BotPostRequest>,
 ) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
+    require_auth(&headers, &state.api_token, state.listen_port)?;
     check_post_rate_limit(&state).await?;
     let clean = sanitize_text(&payload.content).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let event = sign_bot_event(&state, clean)
@@ -469,7 +481,7 @@ async fn publish_mod_label(
     State(state): State<Arc<SeedState>>,
     Json(payload): Json<LabelRequest>,
 ) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
+    require_auth(&headers, &state.api_token, state.listen_port)?;
     check_post_rate_limit(&state).await?;
     let namespace = payload.namespace.unwrap_or_else(|| "moderation".to_string());
     let reason = payload.reason.unwrap_or_default();
@@ -484,9 +496,11 @@ async fn ws_events(
     ws: WebSocketUpgrade,
     State(state): State<Arc<SeedState>>,
 ) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
+    require_auth(&headers, &state.api_token, state.listen_port)?;
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        if origin != "http://127.0.0.1:8787" && origin != "http://localhost:8787" {
+        let allowed_ip = format!("http://127.0.0.1:{}", state.listen_port);
+        let allowed_name = format!("http://localhost:{}", state.listen_port);
+        if origin.contains('@') || (origin != allowed_ip && origin != allowed_name) {
             return Err((StatusCode::FORBIDDEN, "Invalid WebSocket Origin"));
         }
     }
@@ -553,6 +567,10 @@ async fn main() {
         hex::encode(bytes)
     });
 
+    let listen_addr =
+        std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
+    let addr: SocketAddr = listen_addr.parse().expect("Invalid LISTEN_ADDR socket address");
+
     let (tx, _) = broadcast::channel(256);
     let state = Arc::new(SeedState {
         signing_key,
@@ -562,6 +580,7 @@ async fn main() {
         tx,
         ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
         post_timestamps: Mutex::new(VecDeque::with_capacity(MAX_POSTS_PER_MIN)),
+        listen_port: addr.port(),
     });
 
     if let Ok(profile_ev) = build_bot_profile_event(&state) {
@@ -599,9 +618,6 @@ async fn main() {
         .route("/ws", get(ws_events))
         .with_state(state);
 
-    let listen_addr =
-        std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
-    let addr: SocketAddr = listen_addr.parse().expect("Invalid LISTEN_ADDR socket address");
     let token_fingerprint = hex::encode(Sha256::digest(api_token.as_bytes()));
     info!("Hybrid Seed Node listening on {addr}");
     info!("Bot Pubkey (secp256k1): {pubkey_hex}");
@@ -628,6 +644,7 @@ mod tests {
             tx,
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
             post_timestamps: Mutex::new(VecDeque::new()),
+            listen_port: 8787,
         }
     }
 
@@ -652,6 +669,8 @@ mod tests {
         assert!(sanitize_text("go to mysite [dot] com").is_err());
         assert!(sanitize_text("hidden\u{200B}zero-width").is_err());
         assert!(sanitize_text("spoof\u{202E}bidi").is_err());
+        assert!(sanitize_text("join\u{2060}hidden").is_err());
+        assert!(sanitize_text("tag\u{E0001}hidden").is_err());
     }
 
     #[test]
@@ -722,15 +741,15 @@ mod tests {
     #[test]
     fn validate_local_host_enforces_single_localhost_header() {
         let mut headers = HeaderMap::new();
-        assert!(validate_local_host(&headers).is_err());
+        assert!(validate_local_host(&headers, 8787).is_err());
 
         headers.insert("host", "evil.example:8787".parse().unwrap());
-        assert!(validate_local_host(&headers).is_err());
+        assert!(validate_local_host(&headers, 8787).is_err());
 
         headers.insert("host", "127.0.0.1:8787".parse().unwrap());
-        assert!(validate_local_host(&headers).is_ok());
+        assert!(validate_local_host(&headers, 8787).is_ok());
 
         headers.append("host", "localhost:8787".parse().unwrap());
-        assert!(validate_local_host(&headers).is_err());
+        assert!(validate_local_host(&headers, 8787).is_err());
     }
 }

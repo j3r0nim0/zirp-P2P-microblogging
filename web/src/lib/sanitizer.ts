@@ -213,6 +213,25 @@ export function validateEventEnvelope(
     }
   }
 
+  if (event.kind === 1985) {
+    const nsTag = event.tags.find((t) => t[0] === 'L' && t[1]);
+    const labelTag = event.tags.find((t) => t[0] === 'l' && t[1]);
+    const pTag = event.tags.find((t) => t[0] === 'p' && t[1]);
+    if (!nsTag || nsTag[1].length > 40 || !labelTag || labelTag[1].length > 40) {
+      return { ok: false, reason: 'Moderator label missing valid L/l tags' };
+    }
+    if (!pTag || !/^[0-9a-f]{64}$/.test(pTag[1])) {
+      return { ok: false, reason: 'Moderator label missing valid target pubkey' };
+    }
+    if (event.content.length > 200) {
+      return { ok: false, reason: 'Moderator label note too long' };
+    }
+    if (event.content.trim().length > 0) {
+      const check = sanitizePostText(event.content);
+      if (!check.ok) return { ok: false, reason: `Invalid label note: ${check.reason}` };
+    }
+  }
+
   return { ok: true, normalized: event.content };
 }
 

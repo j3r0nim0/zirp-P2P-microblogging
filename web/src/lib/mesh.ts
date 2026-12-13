@@ -30,6 +30,8 @@ const MAX_BANNED_MAP_SIZE = 1000;
 const MAX_EVENTS_PER_MIN_PER_PEER = 60;
 const MAX_NEG_ROUNDS_PER_MIN = 8;
 const MAX_NEG_RANGES_PER_MSG = 16;
+const MAX_GLOBAL_EGRESS_PER_MIN = 240;
+const MAX_OFFERED_IDS_PER_PEER = 500;
 const WORKER_TIMEOUT_MS = 15_000;
 
 type StatusListener = (status: MeshStatus) => void;
@@ -55,6 +57,8 @@ class MeshController {
   private bannedPeers = new Map<string, number>();
   private peerIngressCounts = new Map<string, { windowStart: number; count: number }>();
   private peerNegCounts = new Map<string, { windowStart: number; count: number }>();
+  private offeredIdsByPeer = new Map<string, Set<string>>();
+  private globalEgressWindow = { windowStart: Date.now(), count: 0 };
   private isLeader = false;
   private statusListeners = new Set<StatusListener>();
   private started = false;
@@ -213,9 +217,13 @@ class MeshController {
     await this.joinWotShards();
     void this.syncBotsFromRelays();
 
-    setInterval(() => {
-      void this.syncBotsFromRelays();
-    }, 60 * 1000);
+    const scheduleRelaySync = () => {
+      const delay = 60_000 + Math.floor(Math.random() * 25_000);
+      window.setTimeout(() => {
+        void this.syncBotsFromRelays().finally(scheduleRelaySync);
+      }, delay);
+    };
+    scheduleRelaySync();
 
     setInterval(() => {
       void runLruEviction(this.myPubkey);
@@ -411,7 +419,12 @@ class MeshController {
       const localItems = await db.events
         .where('created_at')
         .between(since, now + 300, true, true)
-        .filter((e) => e.kind !== 10000)
+        .filter(
+          (e) =>
+            e.kind !== 10000 &&
+            e.pubkey !== WELCOME_BOT_PUBKEY &&
+            getAuthorShard(e.pubkey) === shardId
+        )
         .toArray();
 
       const ranges = buildRanges(
@@ -428,6 +441,7 @@ class MeshController {
       // Prune per-peer counters to prevent unbounded memory growth
       this.peerIngressCounts.delete(peerId);
       this.peerNegCounts.delete(peerId);
+      this.offeredIdsByPeer.delete(peerId);
       this.emitStatus();
     });
 
@@ -479,7 +493,12 @@ class MeshController {
         const localItems = await db.events
           .where('created_at')
           .between(sliceMin, sliceMax, true, true)
-          .filter((e) => e.kind !== 10000)
+          .filter(
+            (e) =>
+              e.kind !== 10000 &&
+              e.pubkey !== WELCOME_BOT_PUBKEY &&
+              getAuthorShard(e.pubkey) === shardId
+          )
           .toArray();
 
         const { subRanges, localIdsToSend } = diffRanges(
@@ -493,6 +512,7 @@ class MeshController {
           sendNeg({ type: 'ranges', ranges: subRanges }, peerId);
         }
         if (localIdsToSend.length > 0) {
+          this.recordOfferedIds(peerId, localIdsToSend);
           sendNeg({ type: 'ids', ids: localIdsToSend }, peerId);
         }
       } else if (payload?.type === 'ids' && Array.isArray(payload.ids)) {
@@ -506,15 +526,26 @@ class MeshController {
           sendNeg({ type: 'want_ids', ids: missing }, peerId);
         }
       } else if (payload?.type === 'want_ids' && Array.isArray(payload.ids)) {
+        const offered = this.offeredIdsByPeer.get(peerId);
+        if (!offered || offered.size === 0) return;
+
         const safeIds = payload.ids
           .slice(0, 36)
-          .filter((id): id is string => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id));
+          .filter(
+            (id): id is string =>
+              typeof id === 'string' && /^[0-9a-f]{64}$/.test(id) && offered.has(id)
+          );
         if (safeIds.length === 0) return;
 
+        for (const id of safeIds) offered.delete(id);
+
         const found = await db.events.bulkGet(safeIds);
-        // Never serve private kind: 10000 mute lists to peers
+        // Never serve private kind: 10000 mute lists or local NPC guide to peers
         const wireEvents: NostrEvent[] = found
-          .filter((e): e is NonNullable<typeof e> => Boolean(e) && e!.kind !== 10000)
+          .filter(
+            (e): e is NonNullable<typeof e> =>
+              Boolean(e) && e!.kind !== 10000 && e!.pubkey !== WELCOME_BOT_PUBKEY
+          )
           .map(({ id, pubkey, created_at, kind, tags, content, sig }) => ({
             id,
             pubkey,
@@ -526,7 +557,9 @@ class MeshController {
           }));
 
         for (let i = 0; i < wireEvents.length; i += MAX_BATCH_EVENTS) {
-          sendBatch({ events: wireEvents.slice(i, i + MAX_BATCH_EVENTS) }, peerId);
+          const chunk = wireEvents.slice(i, i + MAX_BATCH_EVENTS);
+          if (!this.consumeGlobalEgress(chunk.length)) break;
+          sendBatch({ events: chunk }, peerId);
         }
       }
     });
@@ -595,9 +628,37 @@ class MeshController {
       }
       this.bannedPeers.set(peerId, bannedUntil);
       this.peers.delete(peerId);
+      this.offeredIdsByPeer.delete(peerId);
       this.closePeerConnection(peerId);
       this.emitStatus();
     }
+  }
+
+  private recordOfferedIds(peerId: string, ids: string[]) {
+    let set = this.offeredIdsByPeer.get(peerId);
+    if (!set) {
+      set = new Set<string>();
+      this.offeredIdsByPeer.set(peerId, set);
+    }
+    for (const id of ids) {
+      if (set.size >= MAX_OFFERED_IDS_PER_PEER) {
+        const oldest = set.values().next().value;
+        if (oldest) set.delete(oldest);
+      }
+      set.add(id);
+    }
+  }
+
+  private consumeGlobalEgress(count: number): boolean {
+    const now = Date.now();
+    if (now - this.globalEgressWindow.windowStart >= 60_000) {
+      this.globalEgressWindow = { windowStart: now, count: 0 };
+    }
+    if (this.globalEgressWindow.count + count > MAX_GLOBAL_EGRESS_PER_MIN) {
+      return false;
+    }
+    this.globalEgressWindow.count += count;
+    return true;
   }
 
   private gossipEvents(events: NostrEvent[], excludePeerId?: string) {
@@ -606,11 +667,23 @@ class MeshController {
     );
     if (publicEvents.length === 0) return;
 
-    for (const [, sendBatch] of this.sendBatchMap) {
+    const byShard = new Map<string, NostrEvent[]>();
+    for (const ev of publicEvents) {
+      const shardId = getAuthorShard(ev.pubkey);
+      const list = byShard.get(shardId);
+      if (list) list.push(ev);
+      else byShard.set(shardId, [ev]);
+    }
+
+    for (const [shardId, shardEvents] of byShard) {
+      const sendBatch = this.sendBatchMap.get(shardId);
+      if (!sendBatch) continue;
       for (const peerId of this.peers) {
         if (peerId === excludePeerId || this.isPeerBanned(peerId)) continue;
-        for (let i = 0; i < publicEvents.length; i += MAX_BATCH_EVENTS) {
-          sendBatch({ events: publicEvents.slice(i, i + MAX_BATCH_EVENTS) }, peerId);
+        for (let i = 0; i < shardEvents.length; i += MAX_BATCH_EVENTS) {
+          const chunk = shardEvents.slice(i, i + MAX_BATCH_EVENTS);
+          if (!this.consumeGlobalEgress(chunk.length)) return;
+          sendBatch({ events: chunk }, peerId);
         }
       }
     }
