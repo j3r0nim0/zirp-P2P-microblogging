@@ -229,6 +229,29 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
         <div className="mt-3 space-y-4 text-xs">
           <div>
             <label className="flex items-center justify-between gap-3">
+              <span className="text-zinc-300">
+                Hybrid Nostr relay sync (mirror &amp; fetch followed posts via WebSocket relays)
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(settings.enableHybridRelaySync)}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  void updateSettings({ enableHybridRelaySync: enabled });
+                  mesh.setHybridRelaySync(enabled);
+                }}
+                className="h-4 w-4 accent-sky-500"
+              />
+            </label>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              Mirrors your public posts to active WebSocket relays and fetches missed posts from
+              people you follow—helpful for offline delivery and large follower counts. Private mute
+              lists (kind: 10000) are never sent.
+            </p>
+          </div>
+
+          <div className="border-t border-zinc-800 pt-3">
+            <label className="flex items-center justify-between gap-3">
               <span className="text-zinc-300">Use self-hosted WebSocket signaling fallback</span>
               <input
                 type="checkbox"

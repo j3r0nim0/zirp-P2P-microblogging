@@ -53,3 +53,67 @@ export function getAuthorShard(pubkey: string, shardCount = DEFAULT_SHARD_COUNT)
 }
 
 export const GLOBAL_LOBBY_SHARD = 'tweeter-lobby-v1';
+
+export interface RelaySyncFilterParams {
+  since: number;
+  modPackPubkeys: string[];
+  hybridEnabled: boolean;
+  myPubkey?: string;
+  followedPubkeys?: string[];
+  excludePubkeys?: string[];
+}
+
+/**
+ * Builds Nostr REQ filter objects for relay polling. Always includes bot posts
+ * (`#t: ['tweeter-bot']`) and subscribed NIP-32 mod packs, and optionally adds
+ * up to 50 followed human authors when Hybrid Nostr Relay Sync is enabled.
+ */
+export function buildRelaySyncFilters({
+  since,
+  modPackPubkeys,
+  hybridEnabled,
+  myPubkey,
+  followedPubkeys = [],
+  excludePubkeys = [],
+}: RelaySyncFilterParams): Record<string, unknown>[] {
+  const filters: Record<string, unknown>[] = [
+    { kinds: [0, 1], '#t': ['tweeter-bot'], since, limit: 100 },
+  ];
+
+  if (modPackPubkeys.length > 0) {
+    filters.push({
+      kinds: [1985],
+      authors: modPackPubkeys.slice(0, 50),
+      since,
+      limit: 100,
+    });
+  }
+
+  if (hybridEnabled) {
+    const excluded = new Set(excludePubkeys);
+    const seen = new Set<string>();
+    const authors: string[] = [];
+
+    const addAuthor = (pk?: string) => {
+      if (!pk || excluded.has(pk) || seen.has(pk) || authors.length >= 50) return;
+      seen.add(pk);
+      authors.push(pk);
+    };
+
+    addAuthor(myPubkey);
+    for (const pk of followedPubkeys) {
+      addAuthor(pk);
+    }
+
+    if (authors.length > 0) {
+      filters.push({
+        kinds: [0, 1, 3, 6],
+        authors,
+        since,
+        limit: 150,
+      });
+    }
+  }
+
+  return filters;
+}

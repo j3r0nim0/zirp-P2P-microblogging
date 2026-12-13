@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_ICE_SERVERS,
   DEFAULT_NOSTR_RELAYS,
+  buildRelaySyncFilters,
   getAuthorShard,
   parseIceServersInput,
 } from './shards';
@@ -79,6 +80,7 @@ class MeshController {
   private activeRelays: string[] = DEFAULT_NOSTR_RELAYS;
   private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
   private forceTurnRelay = false;
+  private hybridRelaySync = false;
   private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
 
   constructor() {
@@ -112,7 +114,9 @@ class MeshController {
         const stored = await db.events.get(data.eventId);
         if (stored && stored.kind !== 10000) {
           const { id, pubkey, created_at, kind, tags, content, sig } = stored;
-          this.gossipEvents([{ id, pubkey, created_at, kind, tags, content, sig }]);
+          const verifiedEvent: NostrEvent = { id, pubkey, created_at, kind, tags, content, sig };
+          this.gossipEvents([verifiedEvent]);
+          void this.publishEventToRelays(verifiedEvent);
         }
       } else if (data.type === 'STATUS_UPDATE' && data.status && !this.isLeader) {
         this.emitStatus(data.status);
@@ -252,6 +256,7 @@ class MeshController {
         ? parseIceServersInput(settings.customIceServers)
         : DEFAULT_ICE_SERVERS;
     this.forceTurnRelay = Boolean(settings.useCustomIceServers && settings.forceTurnRelay);
+    this.hybridRelaySync = Boolean(settings.enableHybridRelaySync);
 
     await this.joinWotShards();
     void this.syncBotsFromRelays();
@@ -357,28 +362,95 @@ class MeshController {
     });
   }
 
+  public setHybridRelaySync(enabled: boolean) {
+    this.hybridRelaySync = enabled;
+    if (enabled && this.isLeader) {
+      void this.syncBotsFromRelays();
+    }
+  }
+
+  private publishEventToRelay(
+    url: string,
+    event: NostrEvent,
+    timeoutMs = 4000
+  ): Promise<boolean> {
+    if (!url.startsWith('wss://')) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      let ws: WebSocket | null = null;
+
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          ws?.close();
+        } catch {
+          // ignore close errors
+        }
+        resolve(ok);
+      };
+
+      const timer = window.setTimeout(() => finish(false), timeoutMs);
+
+      try {
+        ws = new WebSocket(url);
+        ws.onopen = () => {
+          ws?.send(JSON.stringify(['EVENT', event]));
+        };
+        ws.onmessage = (msg) => {
+          const raw = String(msg.data ?? '');
+          if (raw.length > 4096) return;
+          try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed[0] === 'OK' && parsed[1] === event.id) {
+              finish(parsed[2] === true);
+            }
+          } catch {
+            // ignore malformed relay frames
+          }
+        };
+        ws.onerror = () => finish(false);
+        ws.onclose = () => finish(false);
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  private async publishEventToRelays(event: NostrEvent): Promise<void> {
+    if (!this.isLeader || !this.hybridRelaySync || this.activeRelays.length === 0) return;
+    if (event.kind === 10000 || event.pubkey === WELCOME_BOT_PUBKEY) return;
+    await Promise.allSettled(
+      this.activeRelays.map((relay) => this.publishEventToRelay(relay, event))
+    );
+  }
+
   /**
    * Fetches signed bot profiles (kind: 0), bot posts (kind: 1) tagged
-   * `#t: ['tweeter-bot']`, and subscribed NIP-32 mod pack labels (kind: 1985)
-   * from active Nostr relays independently so one dead relay never blocks others.
+   * `#t: ['tweeter-bot']`, subscribed NIP-32 mod pack labels (kind: 1985),
+   * and (when Hybrid Relay Sync is enabled) followed human events from active
+   * Nostr relays independently so one dead relay never blocks others.
    */
   public async syncBotsFromRelays() {
     if (!this.isLeader || this.activeRelays.length === 0) return;
     try {
       const since = Math.floor(Date.now() / 1000) - 7 * 24 * 3600;
-      const filters: Record<string, unknown>[] = [
-        { kinds: [0, 1], '#t': ['tweeter-bot'], since, limit: 100 },
-      ];
-
       const packs = await db.mod_packs.toArray();
-      if (packs.length > 0) {
-        filters.push({
-          kinds: [1985],
-          authors: packs.map((p) => p.pubkey),
-          since,
-          limit: 100,
-        });
+      let followedPubkeys: string[] = [];
+      if (this.hybridRelaySync && this.myPubkey) {
+        const follows = await db.follows.where('follower').equals(this.myPubkey).toArray();
+        followedPubkeys = follows.map((edge) => edge.target);
       }
+
+      const filters = buildRelaySyncFilters({
+        since,
+        modPackPubkeys: packs.map((p) => p.pubkey),
+        hybridEnabled: this.hybridRelaySync,
+        myPubkey: this.myPubkey,
+        followedPubkeys,
+        excludePubkeys: [WELCOME_BOT_PUBKEY],
+      });
 
       const queries = this.activeRelays.flatMap((relay) =>
         filters.map((filter) => this.queryRelayOnce(relay, filter))
@@ -797,6 +869,7 @@ class MeshController {
     if (signed.kind !== 10000) {
       if (this.isLeader) {
         this.gossipEvents([signed]);
+        void this.publishEventToRelays(signed);
       } else {
         this.channel.postMessage({ type: 'PUBLISH_EVENT_ID', eventId: signed.id } satisfies TabBroadcast);
       }

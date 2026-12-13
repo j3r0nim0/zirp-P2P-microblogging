@@ -72,6 +72,7 @@ export interface AppSettings {
   customIceServers: string;
   useCustomIceServers: boolean;
   forceTurnRelay?: boolean;
+  enableHybridRelaySync?: boolean;
   welcomeBotSeeded?: boolean;
   ipNoticeDismissed?: boolean;
 }
@@ -92,6 +93,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customIceServers: '',
   useCustomIceServers: false,
   forceTurnRelay: false,
+  enableHybridRelaySync: false,
   welcomeBotSeeded: false,
   ipNoticeDismissed: false,
 };

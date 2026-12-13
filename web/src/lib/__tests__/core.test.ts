@@ -5,9 +5,11 @@ import { computeFingerprint, buildRanges, diffRanges } from '../negentropy';
 import {
   DEFAULT_ICE_SERVERS,
   DEFAULT_SHARD_COUNT,
+  buildRelaySyncFilters,
   getAuthorShard,
   parseIceServersInput,
 } from '../shards';
+import { DEFAULT_SETTINGS } from '../../types/nostr';
 import {
   GOSSIP_FANOUT,
   MAX_ACTIVE_SHARDS,
@@ -272,5 +274,51 @@ describe('overlay: bounded-degree scaling', () => {
     expect(targets).not.toContain('peer-0');
     expect(targets).not.toContain('peer-2');
     expect(targets).not.toContain('peer-5');
+  });
+});
+
+describe('hybrid relay sync: settings & buildRelaySyncFilters', () => {
+  it('defaults enableHybridRelaySync to false in DEFAULT_SETTINGS', () => {
+    expect(DEFAULT_SETTINGS.enableHybridRelaySync).toBe(false);
+  });
+
+  it('omits human author filter when hybridEnabled is false', () => {
+    const filters = buildRelaySyncFilters({
+      since: 1_700_000_000,
+      modPackPubkeys: ['c'.repeat(64)],
+      hybridEnabled: false,
+      myPubkey: 'a'.repeat(64),
+      followedPubkeys: ['b'.repeat(64)],
+    });
+
+    expect(filters).toHaveLength(2);
+    expect(filters.some((f) => Array.isArray(f.kinds) && f.kinds.includes(6))).toBe(false);
+  });
+
+  it('includes deduplicated human authors (self + follows, excluding excluded keys, capped at 50) when enabled', () => {
+    const myPubkey = '00'.repeat(32);
+    const excluded = 'ff'.repeat(32);
+    const manyFollows = Array.from({ length: 65 }, (_, i) =>
+      (i + 1).toString(16).padStart(64, '1')
+    );
+
+    const filters = buildRelaySyncFilters({
+      since: 1_700_000_000,
+      modPackPubkeys: [],
+      hybridEnabled: true,
+      myPubkey,
+      followedPubkeys: [excluded, myPubkey, ...manyFollows],
+      excludePubkeys: [excluded],
+    });
+
+    const humanFilter = filters.find(
+      (f) => Array.isArray(f.kinds) && (f.kinds as number[]).includes(6)
+    );
+    expect(humanFilter).toBeDefined();
+    const authors = humanFilter?.authors as string[];
+    expect(authors[0]).toBe(myPubkey);
+    expect(authors).not.toContain(excluded);
+    expect(new Set(authors).size).toBe(authors.length);
+    expect(authors.length).toBeLessThanOrEqual(50);
   });
 });
