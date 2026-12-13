@@ -12,6 +12,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { db } from '../lib/db';
+import { Avatar } from './Avatar';
 import { formatHandle, shortKey } from '../lib/handles';
 import { assessPubkey, type TrustAssessment } from '../lib/heuristics';
 import type { ActiveIdentity } from '../lib/keystore';
@@ -166,9 +167,18 @@ export function PostCard({
   const isSuspected = Boolean(trust?.suspectedAutomated && !expandedSuspect);
 
   return (
-    <li className="px-4 py-3.5 hover:bg-zinc-900/35">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
+    <li className="px-4 py-3.5 transition-colors hover:bg-zinc-900/40">
+      <div className="flex items-start gap-3">
+        <Avatar
+          pubkey={post.pubkey}
+          name={profile?.name}
+          isBot={Boolean(post.is_bot || profile?.bot)}
+          size="md"
+        />
+
+        <div className="min-w-0 flex-1">
+          {/* Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="max-w-[12rem] truncate font-semibold text-zinc-100">{authorLabel}</span>
           <span className="font-mono text-[11px] text-zinc-500">{shortKey(post.pubkey)}</span>
@@ -240,7 +250,7 @@ export function PostCard({
           </button>
         </div>
       ) : (
-        <p className="mt-1.5 whitespace-pre-wrap break-words text-[15px] leading-relaxed text-zinc-100">
+        <p className="mt-1 whitespace-pre-wrap break-words text-[15px] leading-[1.45] text-zinc-100">
           {post.content}
         </p>
       )}
@@ -339,7 +349,13 @@ export function PostCard({
                 return (
                   <li key={reply.id} className="rounded-lg bg-zinc-900/60 px-3 py-2">
                     <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
-                      <span className="font-medium text-zinc-200">
+                      <Avatar
+                        pubkey={reply.pubkey}
+                        name={rProf?.name}
+                        isBot={Boolean(reply.is_bot || rProf?.bot)}
+                        size="xs"
+                      />
+                      <span className="truncate font-medium text-zinc-200">
                         {formatHandle(rProf?.name, reply.pubkey)}
                       </span>
                       <span>·</span>
@@ -375,6 +391,8 @@ export function PostCard({
           {replyError && <p className="mt-1 text-xs text-rose-400">{replyError}</p>}
         </div>
       )}
+        </div>
+      </div>
     </li>
   );
 }

@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { AboutFaqTab } from './components/AboutFaqTab';
+import { Avatar } from './components/Avatar';
 import { BotsTab } from './components/BotsTab';
 import { ModerationTab } from './components/ModerationTab';
 import { PostCard } from './components/PostCard';
@@ -390,7 +391,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
       {/* Top Bar */}
-      <header className="sticky top-0 z-10 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
+      <header className="sticky top-0 z-10 border-b border-zinc-800/80 bg-zinc-950/85 backdrop-blur-md">
         <div className="mx-auto flex max-w-2xl items-center justify-between gap-2 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
             <Radio className="h-5 w-5 shrink-0 text-sky-400" />
@@ -401,8 +402,16 @@ export default function App() {
                   ? 'Active leader tab holding WebRTC connections'
                   : 'Synced secondary tab'
               }
-              className="whitespace-nowrap rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-xs text-zinc-400"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-xs text-zinc-300"
             >
+              <span
+                aria-hidden="true"
+                className={`h-2 w-2 rounded-full ${
+                  meshStatus.peerCount > 0
+                    ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]'
+                    : 'bg-zinc-500'
+                }`}
+              />
               {meshStatus.peerCount} {meshStatus.peerCount === 1 ? 'peer' : 'peers'}
             </span>
           </div>
@@ -411,9 +420,17 @@ export default function App() {
             ref={profileTriggerRef}
             type="button"
             onClick={() => setShowKeyModal(true)}
-            className="flex max-w-[10rem] shrink-0 items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:border-zinc-700"
+            className="flex max-w-[11rem] shrink-0 items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 py-1 pl-1.5 pr-2.5 text-xs text-zinc-200 hover:border-zinc-700"
           >
-            <KeyRound className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+            {identity ? (
+              <Avatar
+                pubkey={identity.pubkey}
+                name={profilesMap.get(identity.pubkey)?.name}
+                size="xs"
+              />
+            ) : (
+              <KeyRound className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+            )}
             <span className="truncate">
               {identity
                 ? formatHandle(profilesMap.get(identity.pubkey)?.name, identity.pubkey)
@@ -629,8 +646,14 @@ export default function App() {
                         return (
                           <li
                             key={edge.id}
-                            className="flex items-center justify-between gap-2 py-3 text-xs"
+                            className="flex items-center justify-between gap-2.5 py-3 text-xs"
                           >
+                            <Avatar
+                              pubkey={edge.target}
+                              name={prof?.name}
+                              isBot={Boolean(prof?.bot || isGuide)}
+                              size="sm"
+                            />
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="truncate font-medium text-zinc-100">
@@ -795,16 +818,17 @@ export default function App() {
       {/* Compose Post Modal */}
       {showComposeModal && (
         <div
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4"
+          className="fixed inset-0 z-40 flex items-end justify-center bg-black/75 p-0 sm:items-center sm:p-4"
           onClick={closeComposeModal}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="compose-modal-title"
-            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-900 p-4 shadow-xl"
+            className="w-full max-w-lg rounded-t-2xl border border-zinc-800 bg-zinc-900 p-4 shadow-xl sm:rounded-2xl"
             onClick={(e) => e.stopPropagation()}
           >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-zinc-700 sm:hidden" />
             <div className="flex items-center justify-between border-b border-zinc-800 pb-2.5">
               <h2 id="compose-modal-title" className="text-sm font-semibold text-zinc-100">
                 New Post
@@ -871,16 +895,17 @@ export default function App() {
       {/* Invite QR Code Modal */}
       {showQrModal && identity && (
         <div
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4"
+          className="fixed inset-0 z-40 flex items-end justify-center bg-black/75 p-0 sm:items-center sm:p-4"
           onClick={closeQrModal}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="qr-modal-title"
-            className="w-full max-w-xs rounded-2xl border border-zinc-800 bg-zinc-900 p-5 text-center shadow-xl"
+            className="w-full max-w-sm rounded-t-2xl border border-zinc-800 bg-zinc-900 p-5 text-center shadow-xl sm:max-w-xs sm:rounded-2xl"
             onClick={(e) => e.stopPropagation()}
           >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-zinc-700 sm:hidden" />
             <div className="flex items-center justify-between">
               <h2 id="qr-modal-title" className="text-sm font-semibold text-zinc-100">
                 Scan to Follow Me
@@ -916,16 +941,17 @@ export default function App() {
       {/* Identity & Profile Modal */}
       {showKeyModal && identity && (
         <div
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4"
+          className="fixed inset-0 z-40 flex items-end justify-center bg-black/75 p-0 sm:items-center sm:p-4"
           onClick={closeKeyModal}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="identity-modal-title"
-            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 p-5 shadow-xl"
+            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-zinc-800 bg-zinc-900 p-5 shadow-xl sm:rounded-2xl"
             onClick={(e) => e.stopPropagation()}
           >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-zinc-700 sm:hidden" />
             <div className="flex items-center justify-between">
               <h2 id="identity-modal-title" className="text-base font-semibold">
                 Identity &amp; Profile
