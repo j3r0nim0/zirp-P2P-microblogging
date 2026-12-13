@@ -16,6 +16,7 @@ import {
   Send,
   Shield,
   ShieldCheck,
+  Trash2,
   UserMinus,
   UserPlus,
   Users,
@@ -33,6 +34,7 @@ import {
   exportLocalNsec,
   importLocalNsec,
   loadOrCreateIdentity,
+  purgeLocalKeyAndData,
   type ActiveIdentity,
 } from './lib/keystore';
 import { mesh } from './lib/mesh';
@@ -64,6 +66,8 @@ export default function App() {
   const [nsecCopied, setNsecCopied] = useState(false);
   const [importNsecInput, setImportNsecInput] = useState('');
   const [confirmRestoreNsec, setConfirmRestoreNsec] = useState(false);
+  const [purgeStep, setPurgeStep] = useState<0 | 1 | 2 | 3>(0);
+  const [devicePurged, setDevicePurged] = useState(false);
   const [importNsecError, setImportNsecError] = useState<string | null>(null);
   const [importNsecDone, setImportNsecDone] = useState(false);
   const [copiedNpub, setCopiedNpub] = useState(false);
@@ -203,6 +207,7 @@ export default function App() {
     setShowKeyModal(false);
     setExportedNsec(null);
     setConfirmRestoreNsec(false);
+    setPurgeStep(0);
     profileTriggerRef.current?.focus();
   }
 
@@ -386,6 +391,39 @@ export default function App() {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     }
+  }
+
+  async function handleConfirmPurge() {
+    await purgeLocalKeyAndData();
+    setExportedNsec(null);
+    setIdentity(null);
+    setShowKeyModal(false);
+    setPurgeStep(0);
+    setDevicePurged(true);
+  }
+
+  if (devicePurged) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-zinc-950 p-6 text-zinc-100">
+        <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 text-center shadow-xl">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-rose-500/15 text-rose-400">
+            <Trash2 className="h-6 w-6" />
+          </div>
+          <h1 className="mt-4 text-lg font-semibold text-zinc-100">Key &amp; Local Data Purged</h1>
+          <p className="mt-2 text-sm text-zinc-400">
+            Your secret key and all cached posts, follows, and mutes have been permanently erased
+            from this device. You can safely close this tab.
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-5 w-full rounded-lg bg-zinc-800 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+          >
+            Start Fresh Session
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -1126,6 +1164,101 @@ export default function App() {
                     </p>
                   )}
                 </form>
+
+                {/* Danger Zone: Triple Red Warning Key Purge */}
+                <div className="border-t border-zinc-800 pt-3">
+                  {purgeStep === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPurgeStep(1)}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/5 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/15"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Purge Key from Device…
+                    </button>
+                  )}
+
+                  {purgeStep === 1 && (
+                    <div className="space-y-2.5 rounded-xl border border-rose-500/40 bg-rose-950/40 p-3 text-xs text-rose-200">
+                      <p className="font-semibold text-rose-300">Warning 1 of 3</p>
+                      <p>
+                        This will permanently erase your secret key (<span className="font-mono">nsec</span>) and
+                        all cached posts, follows, and mutes from this browser.
+                      </p>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPurgeStep(2)}
+                          className="flex-1 rounded-lg bg-rose-600/80 py-1.5 font-medium text-white hover:bg-rose-600"
+                        >
+                          Continue (1/3)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPurgeStep(0)}
+                          className="rounded-lg border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {purgeStep === 2 && (
+                    <div className="space-y-2.5 rounded-xl border border-rose-500/70 bg-rose-950/60 p-3 text-xs text-rose-100">
+                      <p className="font-semibold text-rose-300">Warning 2 of 3</p>
+                      <p>
+                        There is no central server and no account recovery. Without your{' '}
+                        <span className="font-mono">nsec</span> backup, your identity is lost
+                        forever.
+                      </p>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPurgeStep(3)}
+                          className="flex-1 rounded-lg bg-rose-600 py-1.5 font-medium text-white hover:bg-rose-500"
+                        >
+                          I Backed Up My Key (2/3)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPurgeStep(0)}
+                          className="rounded-lg border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {purgeStep === 3 && (
+                    <div className="space-y-2.5 rounded-xl border-2 border-red-500 bg-red-950/80 p-3 text-xs text-red-100">
+                      <p className="font-bold uppercase tracking-wide text-red-300">
+                        Final Warning 3 of 3
+                      </p>
+                      <p>
+                        This action cannot be undone. Click below to permanently PURGE your key and
+                        wipe all local data from this device now.
+                      </p>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={handleConfirmPurge}
+                          className="flex-1 rounded-lg bg-red-600 py-1.5 font-bold text-white hover:bg-red-500"
+                        >
+                          PERMANENTLY PURGE KEY (3/3)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPurgeStep(0)}
+                          className="rounded-lg border border-zinc-700 px-3 py-1.5 text-zinc-200 hover:bg-zinc-800"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 

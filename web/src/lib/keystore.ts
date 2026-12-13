@@ -134,3 +134,13 @@ export async function exportLocalNsec(): Promise<string> {
     sk.fill(0);
   }
 }
+
+/**
+ * Permanently erases the local encrypted keypair and wipes all IndexedDB
+ * tables/storage from this browser origin.
+ */
+export async function purgeLocalKeyAndData(): Promise<void> {
+  await db.keystore.delete(PRIMARY_KEY_ID);
+  await Promise.all(db.tables.map((table) => table.clear()));
+  await db.delete();
+}
