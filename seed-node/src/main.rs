@@ -1,0 +1,465 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, State,
+    },
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse},
+    routing::{get, post},
+    Json, Router,
+};
+use k256::schnorr::SigningKey;
+use rand::RngCore;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{broadcast, RwLock, Semaphore};
+use tracing::info;
+use unicode_normalization::UnicodeNormalization;
+
+const MAX_RAW_INPUT_BYTES: usize = 4096;
+const MAX_POST_CHARS: usize = 500;
+const MAX_POST_UTF8_BYTES: usize = 2000;
+const MAX_CACHED_EVENTS: usize = 10_000;
+const MAX_CONCURRENT_WS: usize = 32;
+const MAX_POST_BODY_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NostrEvent {
+    id: String,
+    pubkey: String,
+    created_at: u64,
+    kind: u16,
+    tags: Vec<Vec<String>>,
+    content: String,
+    sig: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BotPostRequest {
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct HealthResponse {
+    status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct BotPostResponse {
+    accepted: bool,
+    event: NostrEvent,
+    cached_events: usize,
+}
+
+struct SeedState {
+    signing_key: SigningKey,
+    pubkey_hex: String,
+    api_token: String,
+    cache: RwLock<VecDeque<NostrEvent>>,
+    tx: broadcast::Sender<NostrEvent>,
+    ws_semaphore: Arc<Semaphore>,
+}
+
+/// Constant-time byte comparison for Bearer token verification.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Rejects missing, duplicate, or non-localhost Host headers (blocks DNS rebinding).
+fn validate_local_host(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    let hosts: Vec<&str> = headers
+        .get_all("host")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if hosts.len() != 1 {
+        return Err((StatusCode::BAD_REQUEST, "Exactly one Host header is required"));
+    }
+    if hosts[0] == "127.0.0.1:8787" || hosts[0] == "localhost:8787" {
+        Ok(())
+    } else {
+        Err((StatusCode::FORBIDDEN, "Invalid Host header (localhost only)"))
+    }
+}
+
+/// Requires `Authorization: Bearer <token>` plus strict localhost Host check.
+fn require_auth(headers: &HeaderMap, expected_token: &str) -> Result<(), (StatusCode, &'static str)> {
+    validate_local_host(headers)?;
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let provided = auth.strip_prefix("Bearer ").unwrap_or("");
+    if constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "Missing or invalid Bearer token"))
+    }
+}
+
+fn link_patterns() -> &'static Vec<Regex> {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        vec![
+            Regex::new(r"(?i)https?://").unwrap(),
+            Regex::new(r"(?i)\b(?:magnet|ipfs|ipns|ftp|ftps|ws|wss|file|data|javascript|vbscript|mailto|tel):").unwrap(),
+            Regex::new(r"(?i)\bwww\.").unwrap(),
+            Regex::new(r"(?i)\.onion\b").unwrap(),
+            Regex::new(r"(?i)(?:\[dot\]|\(dot\)|\{dot\}|\s+dot\s+)").unwrap(),
+            Regex::new(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b").unwrap(),
+            Regex::new(r"(?i)\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|net|org|io|co|app|dev|xyz|me|gg|tv|ai|uk|de|jp|tw|cn|ru|cc|pro|top|vip|club|shop|info|biz|link|site|online|click|ly|to|sh|so|vc|fm|page|lol)\b").unwrap(),
+        ]
+    })
+}
+
+fn has_forbidden_control_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0000}'..='\u{0008}'
+                | '\u{000B}'
+                | '\u{000C}'
+                | '\u{000E}'..='\u{001F}'
+                | '\u{007F}'..='\u{009F}'
+                | '\u{200B}'
+                | '\u{200C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+    })
+}
+
+/// Hardened NFKC text sanitizer aligned 1:1 with `web/src/lib/sanitizer.ts` to eliminate parser differentials.
+fn sanitize_text(raw: &str) -> Result<String, &'static str> {
+    if raw.len() > MAX_RAW_INPUT_BYTES {
+        return Err("Raw input exceeds 4096 byte limit");
+    }
+    let normalized: String = raw.nfkc().collect::<String>().trim().to_string();
+    if normalized.is_empty() {
+        return Err("Post cannot be empty");
+    }
+    if normalized.chars().count() > MAX_POST_CHARS {
+        return Err("Exceeds 500 character limit");
+    }
+    if normalized.len() > MAX_POST_UTF8_BYTES {
+        return Err("UTF-8 byte length exceeds limit");
+    }
+    if has_forbidden_control_chars(&normalized) {
+        return Err("Contains forbidden control, zero-width, or bidi characters");
+    }
+    for re in link_patterns() {
+        if re.is_match(&normalized) {
+            return Err("Links, domains, IP addresses, and obfuscated URLs are not allowed");
+        }
+    }
+    Ok(normalized)
+}
+
+/// Signs a spec-compliant Nostr NIP-01 `kind: 1` bot event using BIP-340 `sign_raw`
+/// (signs the raw 32-byte SHA-256 event ID directly without double-hashing).
+fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'static str> {
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let kind: u16 = 1;
+    let tags = vec![vec!["bot".to_string(), "true".to_string()]];
+
+    let serialized = serde_json::to_string(&(0u8, &state.pubkey_hex, created_at, kind, &tags, &content))
+        .map_err(|_| "Failed to serialize NIP-01 event")?;
+    let mut hasher = Sha256::new();
+    hasher.update(serialized.as_bytes());
+    let id_bytes: [u8; 32] = hasher.finalize().into();
+    let id = hex::encode(id_bytes);
+
+    let mut aux_rand = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut aux_rand);
+    let sig = state
+        .signing_key
+        .sign_raw(&id_bytes, &aux_rand)
+        .map_err(|_| "BIP-340 Schnorr signing failed")?;
+
+    Ok(NostrEvent {
+        id,
+        pubkey: state.pubkey_hex.clone(),
+        created_at,
+        kind,
+        tags,
+        content,
+        sig: hex::encode(sig.to_bytes()),
+    })
+}
+
+async fn dashboard(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+) -> Result<Html<String>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token)?;
+    let count = state.cache.read().await.len();
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
+  <title>Tweeter Hybrid Seed Node</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; background: #09090b; color: #f4f4f5; padding: 2rem; max-width: 640px; margin: 0 auto; }}
+    code {{ background: #18181b; padding: 0.2rem 0.4rem; border-radius: 4px; font-size: 0.85rem; word-break: break-all; }}
+    .card {{ border: 1px solid #27272a; border-radius: 12px; padding: 1.25rem; background: #111113; }}
+  </style>
+</head>
+<body>
+  <h1>Tweeter Hybrid Seed Node</h1>
+  <div class="card">
+    <p><strong>Status:</strong> Running (localhost-only API)</p>
+    <p><strong>Bot Pubkey:</strong> <code>{}</code></p>
+    <p><strong>Cached Events:</strong> {} / {}</p>
+    <p><strong>Endpoints:</strong> <code>GET /health</code>, <code>GET /events</code>, <code>POST /post</code> (Bearer auth), <code>GET /ws</code> (Bearer auth)</p>
+  </div>
+</body>
+</html>"#,
+        state.pubkey_hex, count, MAX_CACHED_EVENTS
+    );
+    Ok(Html(html))
+}
+
+async fn health(headers: HeaderMap) -> Result<Json<HealthResponse>, (StatusCode, &'static str)> {
+    validate_local_host(&headers)?;
+    Ok(Json(HealthResponse { status: "ok" }))
+}
+
+async fn list_events(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+) -> Result<Json<Vec<NostrEvent>>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token)?;
+    let cache = state.cache.read().await;
+    let items: Vec<NostrEvent> = cache.iter().rev().take(100).cloned().collect();
+    Ok(Json(items))
+}
+
+async fn publish_bot_post(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+    Json(payload): Json<BotPostRequest>,
+) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token)?;
+    let clean = sanitize_text(&payload.content).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let event = sign_bot_event(&state, clean)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let cached_events = {
+        let mut cache = state.cache.write().await;
+        if cache.len() >= MAX_CACHED_EVENTS {
+            cache.pop_front();
+        }
+        cache.push_back(event.clone());
+        cache.len()
+    };
+
+    let _ = state.tx.send(event.clone());
+
+    Ok(Json(BotPostResponse {
+        accepted: true,
+        event,
+        cached_events,
+    }))
+}
+
+async fn ws_events(
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<SeedState>>,
+) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token)?;
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let host_part = origin.split("://").nth(1).unwrap_or("");
+        if !host_part.starts_with("127.0.0.1:") && !host_part.starts_with("localhost:") {
+            return Err((StatusCode::FORBIDDEN, "Invalid WebSocket Origin"));
+        }
+    }
+    let permit = state
+        .ws_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Max WebSocket connections reached"))?;
+    let rx = state.tx.subscribe();
+    Ok(ws
+        .max_message_size(4096)
+        .on_upgrade(move |socket| handle_ws(socket, rx, permit)))
+}
+
+async fn handle_ws(
+    mut socket: WebSocket,
+    mut rx: broadcast::Receiver<NostrEvent>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    loop {
+        tokio::select! {
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if let Ok(json) = serde_json::to_string(&ev) {
+                            if socket.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    // Generate or load secp256k1 signing key
+    let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+    // Generate random 32-byte Bearer token unless SEED_API_TOKEN is explicitly provided
+    let api_token = std::env::var("SEED_API_TOKEN").unwrap_or_else(|_| {
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        hex::encode(bytes)
+    });
+
+    let (tx, _) = broadcast::channel(256);
+    let state = Arc::new(SeedState {
+        signing_key,
+        pubkey_hex: pubkey_hex.clone(),
+        api_token: api_token.clone(),
+        cache: RwLock::new(VecDeque::with_capacity(1024)),
+        tx,
+        ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
+    });
+
+    let app = Router::new()
+        .route("/", get(dashboard))
+        .route("/health", get(health))
+        .route("/events", get(list_events))
+        .route(
+            "/post",
+            post(publish_bot_post).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
+        )
+        .route("/ws", get(ws_events))
+        .with_state(state);
+
+    let listen_addr =
+        std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
+    let addr: SocketAddr = listen_addr.parse().expect("Invalid LISTEN_ADDR socket address");
+    let token_fingerprint = hex::encode(Sha256::digest(api_token.as_bytes()));
+    info!("Hybrid Seed Node listening on {addr}");
+    info!("Bot Pubkey (secp256k1): {pubkey_hex}");
+    info!("Local API Bearer Token SHA-256 prefix: {}", &token_fingerprint[..8]);
+
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k256::schnorr::{Signature, VerifyingKey};
+
+    fn test_state() -> SeedState {
+        let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
+        let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let (tx, _) = broadcast::channel(16);
+        SeedState {
+            signing_key,
+            pubkey_hex,
+            api_token: "test-token-123".to_string(),
+            cache: RwLock::new(VecDeque::new()),
+            tx,
+            ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
+        }
+    }
+
+    #[test]
+    fn sanitize_accepts_valid_text_and_nfkc_normalizes() {
+        let out = sanitize_text("  Hello\u{FF01} Pure text only.  ").unwrap();
+        assert_eq!(out, "Hello! Pure text only.");
+    }
+
+    #[test]
+    fn sanitize_rejects_empty_and_overlong_text() {
+        assert!(sanitize_text("   ").is_err());
+        assert!(sanitize_text(&"a".repeat(501)).is_err());
+        assert!(sanitize_text(&"a".repeat(MAX_RAW_INPUT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn sanitize_rejects_links_ips_obfuscation_and_bidi() {
+        assert!(sanitize_text("visit www.example.com now").is_err());
+        assert!(sanitize_text("check example.org today").is_err());
+        assert!(sanitize_text("ping 192.168.1.10 please").is_err());
+        assert!(sanitize_text("go to mysite [dot] com").is_err());
+        assert!(sanitize_text("hidden\u{200B}zero-width").is_err());
+        assert!(sanitize_text("spoof\u{202E}bidi").is_err());
+    }
+
+    #[test]
+    fn sign_bot_event_produces_valid_bip340_schnorr_signature() {
+        let state = test_state();
+        let ev = sign_bot_event(&state, "Market update: calm waters.".to_string()).unwrap();
+        assert_eq!(ev.kind, 1);
+        assert_eq!(ev.pubkey, state.pubkey_hex);
+        assert_eq!(ev.tags, vec![vec!["bot".to_string(), "true".to_string()]]);
+
+        let id_bytes = hex::decode(&ev.id).unwrap();
+        let sig_bytes = hex::decode(&ev.sig).unwrap();
+        let sig = Signature::try_from(sig_bytes.as_slice()).unwrap();
+        let vk = VerifyingKey::from_bytes(&hex::decode(&ev.pubkey).unwrap()).unwrap();
+        assert!(vk.verify_raw(&id_bytes, &sig).is_ok());
+    }
+
+    #[test]
+    fn validate_local_host_enforces_single_localhost_header() {
+        let mut headers = HeaderMap::new();
+        assert!(validate_local_host(&headers).is_err());
+
+        headers.insert("host", "evil.example:8787".parse().unwrap());
+        assert!(validate_local_host(&headers).is_err());
+
+        headers.insert("host", "127.0.0.1:8787".parse().unwrap());
+        assert!(validate_local_host(&headers).is_ok());
+
+        headers.append("host", "localhost:8787".parse().unwrap());
+        assert!(validate_local_host(&headers).is_err());
+    }
+}

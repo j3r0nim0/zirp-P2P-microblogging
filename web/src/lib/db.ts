@@ -1,0 +1,202 @@
+import Dexie, { type EntityTable } from 'dexie';
+import { DEFAULT_SETTINGS, type AppSettings, type ProfileMetadata, type StoredEvent } from '../types/nostr';
+
+export interface FollowEdge {
+  id: string; // `${follower}:${target}`
+  follower: string;
+  target: string;
+  hop: 1 | 2;
+  marker?: string; // e.g. 'operator-of'
+  added_at: number;
+}
+
+export interface BlacklistEntry {
+  key: string; // pubkey, event id, or lowercase keyword
+  type: 'pubkey' | 'event' | 'word';
+  added_at: number;
+}
+
+export interface PeerScore {
+  peerId: string;
+  score: number;
+  lastSeen: number;
+  bannedUntil?: number;
+}
+
+export interface KeystoreRecord {
+  id: string;
+  wrappingKey: CryptoKey;
+  iv: Uint8Array;
+  ciphertext: ArrayBuffer;
+  pubkey: string;
+  createdAt: number;
+}
+
+export interface ReportRecord {
+  id: string; // event id of kind: 1984
+  reporter: string;
+  targetPubkey: string;
+  targetEventId?: string;
+  category: string;
+  created_at: number;
+}
+
+export interface ModLabelRecord {
+  id: string; // event id of kind: 1985
+  moderator: string;
+  targetPubkey: string;
+  namespace: string; // L tag
+  label: string; // l tag
+  created_at: number;
+}
+
+export interface ModPackSubscription {
+  pubkey: string;
+  name: string;
+  subscribed_at: number;
+}
+
+export class TweeterDB extends Dexie {
+  events!: EntityTable<StoredEvent, 'id'>;
+  profiles!: EntityTable<ProfileMetadata, 'pubkey'>;
+  follows!: EntityTable<FollowEdge, 'id'>;
+  blacklist!: EntityTable<BlacklistEntry, 'key'>;
+  peer_scores!: EntityTable<PeerScore, 'peerId'>;
+  keystore!: EntityTable<KeystoreRecord, 'id'>;
+  reports!: EntityTable<ReportRecord, 'id'>;
+  mod_labels!: EntityTable<ModLabelRecord, 'id'>;
+  mod_packs!: EntityTable<ModPackSubscription, 'pubkey'>;
+  settings!: EntityTable<AppSettings, 'id'>;
+
+  constructor() {
+    super('project-tweeter-db-v2');
+    this.version(1).stores({
+      events: 'id, pubkey, kind, created_at, received_at, [pubkey+created_at], is_bot, reply_to, repost_of',
+      profiles: 'pubkey, bot, operator, updated_at',
+      follows: 'id, follower, target, hop, marker',
+      blacklist: 'key, type',
+      peer_scores: 'peerId, score, lastSeen',
+      keystore: 'id',
+      reports: 'id, reporter, targetPubkey, targetEventId, category',
+      mod_labels: 'id, moderator, targetPubkey, namespace, label',
+      mod_packs: 'pubkey',
+      settings: 'id',
+    });
+  }
+}
+
+export const db = new TweeterDB();
+
+export async function getSettings(): Promise<AppSettings> {
+  const existing = await db.settings.get(DEFAULT_SETTINGS.id);
+  if (existing) return { ...DEFAULT_SETTINGS, ...existing };
+  await db.settings.put(DEFAULT_SETTINGS);
+  return DEFAULT_SETTINGS;
+}
+
+export async function updateSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
+  const current = await getSettings();
+  const next = { ...current, ...patch, id: DEFAULT_SETTINGS.id };
+  await db.settings.put(next);
+  return next;
+}
+
+/**
+ * Enforce replaceable-event conflict resolution (kind: 0, 3, 10000):
+ * only overwrite when incoming.created_at > existing.created_at (tie-break: lowest lexical id).
+ */
+export async function putEventWithReplaceableRules(ev: StoredEvent): Promise<boolean> {
+  const isReplaceable = ev.kind === 0 || ev.kind === 3 || ev.kind === 10000;
+
+  if (!isReplaceable) {
+    const existing = await db.events.get(ev.id);
+    if (existing) return false;
+    await db.events.put(ev);
+    return true;
+  }
+
+  const existingList = await db.events
+    .where('[pubkey+created_at]')
+    .between([ev.pubkey, Dexie.minKey], [ev.pubkey, Dexie.maxKey])
+    .filter((row) => row.kind === ev.kind)
+    .toArray();
+
+  for (const old of existingList) {
+    if (old.created_at > ev.created_at) return false;
+    if (old.created_at === ev.created_at && old.id <= ev.id) return false;
+  }
+
+  await db.transaction('rw', db.events, async () => {
+    for (const old of existingList) {
+      await db.events.delete(old.id);
+    }
+    await db.events.put(ev);
+  });
+
+  return true;
+}
+
+/**
+ * LRU Eviction enforcing retention bounds across ALL event kinds.
+ * Pins myPubkey and verified hop=1 metadata (kind 0, 3) while evicting oldest unpinned rows first.
+ */
+export async function runLruEviction(myPubkey?: string): Promise<number> {
+  const settings = await getSettings();
+  const cutoffSec = Math.floor(Date.now() / 1000) - settings.maxCacheDays * 86400;
+
+  const pinnedPubkeys = new Set<string>();
+  if (myPubkey) {
+    pinnedPubkeys.add(myPubkey);
+    const edges = await db.follows.where('follower').equals(myPubkey).toArray();
+    for (const e of edges) pinnedPubkeys.add(e.target);
+  }
+
+  const isPinned = (ev: StoredEvent) =>
+    (ev.kind === 10000 && ev.pubkey === myPubkey) ||
+    ((ev.kind === 0 || ev.kind === 3) && pinnedPubkeys.has(ev.pubkey));
+
+  let evicted = 0;
+
+  // 1. Time-based eviction for expired unpinned events (including kind 0, 3, 1984, 1985)
+  const expired = await db.events
+    .where('created_at')
+    .below(cutoffSec)
+    .filter((e) => !isPinned(e))
+    .primaryKeys();
+
+  if (expired.length > 0) {
+    await db.events.bulkDelete(expired);
+    evicted += expired.length;
+  }
+
+  // 2. Count-based LRU eviction prioritizing unpinned non-1-hop events
+  const total = await db.events.count();
+  if (total > settings.maxCacheEvents) {
+    const overflow = total - settings.maxCacheEvents;
+    const oldest = await db.events.orderBy('created_at').limit(overflow * 2).toArray();
+    const toDelete: string[] = [];
+
+    for (const ev of oldest) {
+      if (toDelete.length >= overflow) break;
+      if (!isPinned(ev) && !pinnedPubkeys.has(ev.pubkey)) {
+        toDelete.push(ev.id);
+      }
+    }
+
+    if (toDelete.length < overflow) {
+      for (const ev of oldest) {
+        if (toDelete.length >= overflow) break;
+        if (!isPinned(ev) && !toDelete.includes(ev.id)) {
+          toDelete.push(ev.id);
+        }
+      }
+    }
+
+    if (toDelete.length > 0) {
+      await db.events.bulkDelete(toDelete);
+      evicted += toDelete.length;
+    }
+  }
+
+  return evicted;
+}

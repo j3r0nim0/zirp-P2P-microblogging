@@ -1,0 +1,215 @@
+import type { NostrEvent, ReportCategory, SanitizerResult } from '../types/nostr';
+
+export const MAX_RAW_INPUT_BYTES = 4096; // Pre-NFKC ceiling to prevent expansion DoS
+export const MAX_POST_CHARS = 500;
+export const MAX_POST_UTF8_BYTES = 2000;
+export const MAX_FUTURE_SKEW_SEC = 5 * 60; // +5 minutes
+export const MAX_EVENT_BYTES_DEFAULT = 2048;
+export const MAX_EVENT_BYTES_FOLLOW_LIST = 8192;
+export const MAX_TAGS_DEFAULT = 50;
+export const MAX_TAGS_FOLLOW_LIST = 500;
+
+export const ALLOWED_KINDS = new Set<number>([0, 1, 3, 6, 1984, 1985, 10000]);
+
+export const ALLOWED_REPORT_CATEGORIES = new Set<ReportCategory>([
+  'spam',
+  'unlabeled-bot',
+  'impersonation',
+  'illegal',
+  'nudity',
+  'profanity',
+  'malware',
+  'other',
+]);
+
+// Rejects all Unicode control (Cc), format/bidi/invisible (Cf), and Unicode Tag chars — permitting only \n (0x0A)
+const FORBIDDEN_UNICODE_RE = /[\p{Cc}\p{Cf}\u{E0000}-\u{E007F}]/gu;
+
+// Strict zero-link / zero-pointer patterns using explicit ASCII classes for 1:1 Rust parity
+const FORBIDDEN_LINK_PATTERNS: RegExp[] = [
+  /https?:\/\//i,
+  /(?:^|[^A-Za-z0-9])(?:magnet|ipfs|ipns|ftp|ftps|ws|wss|file|data|javascript|vbscript|mailto|tel):/i,
+  /(?:^|[^A-Za-z0-9])www\./i,
+  /\.onion(?:$|[^A-Za-z0-9])/i,
+  /(?:\[dot\]|\(dot\)|\{dot\}|[ \t]+dot[ \t]+)/i,
+  // Bare IPv4 address literals
+  /(?:^|[^0-9])(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(?:$|[^0-9])/,
+  // General domain.tld & punycode (xn--) matching
+  /(?:^|[^A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.(?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,32})(?:$|[^A-Za-z0-9])/i,
+];
+
+function hasForbiddenControlChars(normalized: string): boolean {
+  const matches = normalized.match(FORBIDDEN_UNICODE_RE);
+  if (!matches) return false;
+  return matches.some((ch) => ch !== '\n');
+}
+
+/**
+ * Deterministic text sanitizer enforced on both Send and Receive.
+ * Enforces raw byte cap -> Unicode NFKC -> scalar count & UTF-8 byte cap -> control/link checks.
+ */
+export function sanitizePostText(raw: string): SanitizerResult {
+  if (typeof raw !== 'string') {
+    return { ok: false, reason: 'Content must be a string' };
+  }
+
+  const encoder = new TextEncoder();
+  if (encoder.encode(raw).byteLength > MAX_RAW_INPUT_BYTES) {
+    return { ok: false, reason: 'Raw input exceeds maximum allowed byte size' };
+  }
+
+  const normalized = raw.normalize('NFKC').replace(/\r\n?/g, '\n').trim();
+
+  if (normalized.length === 0) {
+    return { ok: false, reason: 'Post cannot be empty' };
+  }
+
+  const scalarCount = Array.from(normalized).length;
+  if (scalarCount > MAX_POST_CHARS) {
+    return { ok: false, reason: `Exceeds ${MAX_POST_CHARS} character limit (${scalarCount})` };
+  }
+
+  const utf8Bytes = encoder.encode(normalized).byteLength;
+  if (utf8Bytes > MAX_POST_UTF8_BYTES) {
+    return { ok: false, reason: `UTF-8 byte length exceeds limit (${MAX_POST_UTF8_BYTES})` };
+  }
+
+  if (hasForbiddenControlChars(normalized)) {
+    return { ok: false, reason: 'Contains forbidden control, zero-width, or bidi characters' };
+  }
+
+  for (const pattern of FORBIDDEN_LINK_PATTERNS) {
+    if (pattern.test(normalized)) {
+      return { ok: false, reason: 'Links, domains, IP addresses, and obfuscated URLs are not allowed' };
+    }
+  }
+
+  return { ok: true, normalized };
+}
+
+/**
+ * Validates kind allowlist, lowercase hex formats, serialized byte cap, tag bounds,
+ * clock skew, and per-kind content rules BEFORE signature verification or storage.
+ */
+export function validateEventEnvelope(
+  event: NostrEvent,
+  nowSec = Math.floor(Date.now() / 1000)
+): SanitizerResult {
+  if (!event || typeof event !== 'object') {
+    return { ok: false, reason: 'Malformed event object' };
+  }
+
+  if (typeof event.kind !== 'number' || !ALLOWED_KINDS.has(event.kind)) {
+    return { ok: false, reason: `Unsupported event kind: ${String(event.kind)}` };
+  }
+
+  if (typeof event.id !== 'string' || !/^[0-9a-f]{64}$/.test(event.id)) {
+    return { ok: false, reason: 'Invalid lowercase hex event id' };
+  }
+
+  if (typeof event.pubkey !== 'string' || !/^[0-9a-f]{64}$/.test(event.pubkey)) {
+    return { ok: false, reason: 'Invalid lowercase hex pubkey' };
+  }
+
+  if (typeof event.sig !== 'string' || !/^[0-9a-f]{128}$/.test(event.sig)) {
+    return { ok: false, reason: 'Invalid lowercase hex signature format' };
+  }
+
+  if (
+    typeof event.created_at !== 'number' ||
+    !Number.isSafeInteger(event.created_at) ||
+    event.created_at <= 0
+  ) {
+    return { ok: false, reason: 'Invalid created_at timestamp' };
+  }
+
+  if (event.created_at > nowSec + MAX_FUTURE_SKEW_SEC) {
+    return { ok: false, reason: 'Event timestamp too far in the future' };
+  }
+
+  if (!Array.isArray(event.tags)) {
+    return { ok: false, reason: 'Tags must be an array' };
+  }
+
+  const maxTags = event.kind === 3 ? MAX_TAGS_FOLLOW_LIST : MAX_TAGS_DEFAULT;
+  if (event.tags.length > maxTags) {
+    return { ok: false, reason: `Tag count exceeds cap (${maxTags})` };
+  }
+
+  for (const tag of event.tags) {
+    if (!Array.isArray(tag) || tag.length === 0 || tag.length > 6) {
+      return { ok: false, reason: 'Malformed tag entry' };
+    }
+    for (const part of tag) {
+      if (typeof part !== 'string' || part.length > 128) {
+        return { ok: false, reason: 'Tag element invalid or too long' };
+      }
+    }
+  }
+
+  if (typeof event.content !== 'string') {
+    return { ok: false, reason: 'Content must be a string' };
+  }
+
+  const maxBytes = event.kind === 3 ? MAX_EVENT_BYTES_FOLLOW_LIST : MAX_EVENT_BYTES_DEFAULT;
+  const serializedBytes = new TextEncoder().encode(JSON.stringify(event)).byteLength;
+  if (serializedBytes > maxBytes) {
+    return { ok: false, reason: `Event exceeds max byte size (${maxBytes})` };
+  }
+
+  if (event.kind === 1) {
+    return sanitizePostText(event.content);
+  }
+
+  if (event.kind === 0) {
+    try {
+      const parsed = JSON.parse(event.content) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, reason: 'kind 0 content must be a JSON object' };
+      }
+      if (typeof parsed.name === 'string' && parsed.name.trim().length > 0) {
+        const res = sanitizePostText(parsed.name);
+        if (!res.ok) return { ok: false, reason: `Invalid profile name: ${res.reason}` };
+      }
+      if (typeof parsed.about === 'string' && parsed.about.trim().length > 0) {
+        const res = sanitizePostText(parsed.about);
+        if (!res.ok) return { ok: false, reason: `Invalid profile bio: ${res.reason}` };
+      }
+      if (
+        parsed.operator !== undefined &&
+        (typeof parsed.operator !== 'string' || !/^[0-9a-f]{64}$/.test(parsed.operator))
+      ) {
+        return { ok: false, reason: 'Invalid operator pubkey in kind 0' };
+      }
+    } catch {
+      return { ok: false, reason: 'Malformed kind 0 JSON' };
+    }
+  }
+
+  if (event.kind === 10000 && event.tags.length > 0) {
+    return { ok: false, reason: 'kind 10000 must not contain plaintext outer tags' };
+  }
+
+  if (event.kind === 1984) {
+    const pTag = event.tags.find((t) => t[0] === 'p' && t[1]);
+    if (!pTag || !/^[0-9a-f]{64}$/.test(pTag[1])) {
+      return { ok: false, reason: 'Report missing valid target pubkey' };
+    }
+    const category = (pTag[2] ?? 'other') as ReportCategory;
+    if (!ALLOWED_REPORT_CATEGORIES.has(category)) {
+      return { ok: false, reason: 'Unsupported report category' };
+    }
+    if (event.content.length > 200) {
+      return { ok: false, reason: 'Report note too long' };
+    }
+  }
+
+  return { ok: true, normalized: event.content };
+}
+
+export function isBotTaggedEvent(event: NostrEvent): boolean {
+  return (
+    Array.isArray(event.tags) &&
+    event.tags.some((t) => Array.isArray(t) && t[0] === 'bot' && t[1] === 'true')
+  );
+}

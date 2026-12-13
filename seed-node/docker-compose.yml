@@ -1,0 +1,16 @@
+services:
+  seed-node:
+    build: .
+    container_name: tweeter-seed-node
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - RUST_LOG=info
+      - LISTEN_ADDR=0.0.0.0:8787
+      - SEED_API_TOKEN=${SEED_API_TOKEN:?SEED_API_TOKEN must be set (min 32 chars)}

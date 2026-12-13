@@ -1,0 +1,333 @@
+import { useEffect, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import {
+  AlertTriangle,
+  Ban,
+  Bot,
+  Flag,
+  MessageSquare,
+  Repeat2,
+  ShieldCheck,
+  UserMinus,
+  UserPlus,
+} from 'lucide-react';
+import { db } from '../lib/db';
+import { assessPubkey, type TrustAssessment } from '../lib/heuristics';
+import type { ActiveIdentity } from '../lib/keystore';
+import { mesh } from '../lib/mesh';
+import { addToLocalBlacklist, muteAllBotsByOperator } from '../lib/moderation';
+import type { ProfileMetadata, ReportCategory, StoredEvent } from '../types/nostr';
+
+interface PostCardProps {
+  post: StoredEvent;
+  identity: ActiveIdentity | null;
+  profile?: ProfileMetadata;
+  isFollowing: boolean;
+  profilesMap: Map<string, ProfileMetadata>;
+}
+
+function shortKey(pubkey: string): string {
+  return `${pubkey.slice(0, 8)}…${pubkey.slice(-6)}`;
+}
+
+function formatTime(unixSec: number): string {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+  if (diff < 60) return `${diff}s`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  return new Date(unixSec * 1000).toLocaleDateString();
+}
+
+export function PostCard({
+  post,
+  identity,
+  profile,
+  isFollowing,
+  profilesMap,
+}: PostCardProps) {
+  const [showReplies, setShowReplies] = useState(false);
+  const [replyDraft, setReplyDraft] = useState('');
+  const [replying, setReplying] = useState(false);
+  const [replyError, setReplyError] = useState<string | null>(null);
+  const [showReportMenu, setShowReportMenu] = useState(false);
+  const [reposted, setReposted] = useState(false);
+  const [trust, setTrust] = useState<TrustAssessment | null>(null);
+  const [expandedSuspect, setExpandedSuspect] = useState(false);
+
+  const replies = useLiveQuery(
+    () =>
+      db.events
+        .where('reply_to')
+        .equals(post.id)
+        .sortBy('created_at'),
+    [post.id],
+    []
+  );
+
+  useEffect(() => {
+    let active = true;
+    assessPubkey(post.pubkey, identity?.pubkey).then((res) => {
+      if (active) setTrust(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [post.pubkey, identity?.pubkey]);
+
+  if (trust?.isQuarantined) {
+    return null;
+  }
+
+  const isMe = identity?.pubkey === post.pubkey;
+  const authorLabel = profile?.name?.trim() || shortKey(post.pubkey);
+  const operatorProfile = trust?.verifiedOperator
+    ? profilesMap.get(trust.verifiedOperator)
+    : undefined;
+
+  async function handleReply(e: React.FormEvent) {
+    e.preventDefault();
+    if (!identity || !replyDraft.trim() || replying) return;
+    setReplyError(null);
+    setReplying(true);
+    try {
+      await mesh.publishPost(replyDraft, identity, { id: post.id, pubkey: post.pubkey });
+      setReplyDraft('');
+      setShowReplies(true);
+    } catch (err) {
+      setReplyError(err instanceof Error ? err.message : 'Reply failed');
+    } finally {
+      setReplying(false);
+    }
+  }
+
+  async function handleRepost() {
+    if (!identity || reposted) return;
+    await mesh.publishRepost(post, identity);
+    setReposted(true);
+  }
+
+  async function handleToggleFollow() {
+    if (!identity || isMe) return;
+    await mesh.toggleFollow(post.pubkey, identity);
+  }
+
+  async function handleMuteAuthor() {
+    if (!identity || isMe) return;
+    await addToLocalBlacklist(post.pubkey, 'pubkey');
+    await mesh.syncMuteList(identity);
+  }
+
+  async function handleMuteOperatorBots() {
+    if (!identity || !profile?.operator) return;
+    await muteAllBotsByOperator(profile.operator);
+    await mesh.syncMuteList(identity);
+  }
+
+  async function handleReport(category: ReportCategory) {
+    if (!identity || isMe) return;
+    await mesh.publishReport(post.pubkey, category, identity, post.id);
+    setShowReportMenu(false);
+  }
+
+  const isSuspected = Boolean(trust?.suspectedAutomated && !expandedSuspect);
+
+  return (
+    <li className="px-4 py-3.5 hover:bg-zinc-900/35">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-semibold text-zinc-100">{authorLabel}</span>
+          <span className="font-mono text-[11px] text-zinc-500">{shortKey(post.pubkey)}</span>
+
+          {isMe && (
+            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+              YOU
+            </span>
+          )}
+
+          {(post.is_bot || profile?.bot) && (
+            <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+              <Bot className="h-3 w-3" />
+              BOT
+            </span>
+          )}
+
+          {trust?.verifiedOperator && (
+            <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+              <ShieldCheck className="h-3 w-3" />
+              Operated by @{operatorProfile?.name || shortKey(trust.verifiedOperator)}
+            </span>
+          )}
+
+          {post.pow_bits >= 16 && (
+            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+              PoW {post.pow_bits}b
+            </span>
+          )}
+
+          <span>·</span>
+          <time dateTime={new Date(post.created_at * 1000).toISOString()}>
+            {formatTime(post.created_at)}
+          </time>
+        </div>
+
+        {!isMe && identity && (
+          <button
+            type="button"
+            onClick={handleToggleFollow}
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition ${
+              isFollowing
+                ? 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300'
+                : 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+            }`}
+          >
+            {isFollowing ? <UserMinus className="h-3 w-3" /> : <UserPlus className="h-3 w-3" />}
+            {isFollowing ? 'Following' : 'Follow'}
+          </button>
+        )}
+      </div>
+
+      {/* Body or Automated Heuristic Collapse */}
+      {isSuspected ? (
+        <div className="mt-2 flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-300">
+          <span className="flex items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            Automated activity suspected ({trust?.automationReason})
+          </span>
+          <button
+            type="button"
+            onClick={() => setExpandedSuspect(true)}
+            className="underline hover:text-amber-200"
+          >
+            Show anyway
+          </button>
+        </div>
+      ) : (
+        <p className="mt-1.5 whitespace-pre-wrap break-words text-[15px] leading-relaxed text-zinc-100">
+          {post.content}
+        </p>
+      )}
+
+      {/* Action Bar */}
+      <div className="mt-2.5 flex flex-wrap items-center gap-4 text-xs text-zinc-500">
+        <button
+          type="button"
+          onClick={() => setShowReplies((v) => !v)}
+          className="flex items-center gap-1 hover:text-sky-400"
+        >
+          <MessageSquare className="h-3.5 w-3.5" />
+          <span>{replies.length}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleRepost}
+          className={`flex items-center gap-1 transition ${
+            reposted ? 'text-emerald-400' : 'hover:text-emerald-400'
+          }`}
+        >
+          <Repeat2 className="h-3.5 w-3.5" />
+          <span>{reposted ? 'Reposted' : 'Repost'}</span>
+        </button>
+
+        {!isMe && identity && (
+          <>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowReportMenu((v) => !v)}
+                className="flex items-center gap-1 hover:text-amber-400"
+              >
+                <Flag className="h-3.5 w-3.5" />
+                <span>Flag</span>
+              </button>
+              {showReportMenu && (
+                <div className="absolute left-0 top-6 z-10 w-44 rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 shadow-xl">
+                  {(['unlabeled-bot', 'spam', 'impersonation', 'illegal'] as ReportCategory[]).map(
+                    (cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => handleReport(cat)}
+                        className="block w-full rounded px-2 py-1 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+                      >
+                        Flag as {cat}
+                      </button>
+                    )
+                  )}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleMuteAuthor}
+              className="flex items-center gap-1 hover:text-rose-400"
+              title="Mute user locally and stop relaying their events"
+            >
+              <Ban className="h-3.5 w-3.5" />
+              <span>Mute</span>
+            </button>
+
+            {profile?.bot && profile.operator && (
+              <button
+                type="button"
+                onClick={handleMuteOperatorBots}
+                className="text-[11px] text-zinc-500 hover:text-rose-400"
+              >
+                Mute operator&apos;s bots
+              </button>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Inline Thread & Reply Composer */}
+      {showReplies && (
+        <div className="mt-3 border-l-2 border-zinc-800 pl-3">
+          {replies.length > 0 && (
+            <ul className="mb-2.5 space-y-2">
+              {replies.map((reply) => {
+                const rProf = profilesMap.get(reply.pubkey);
+                return (
+                  <li key={reply.id} className="rounded-lg bg-zinc-900/60 px-3 py-2">
+                    <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                      <span className="font-medium text-zinc-200">
+                        {rProf?.name || shortKey(reply.pubkey)}
+                      </span>
+                      <span>·</span>
+                      <span>{formatTime(reply.created_at)}</span>
+                    </div>
+                    <p className="mt-1 whitespace-pre-wrap break-words text-sm text-zinc-200">
+                      {reply.content}
+                    </p>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {identity && (
+            <form onSubmit={handleReply} className="flex gap-2">
+              <input
+                type="text"
+                value={replyDraft}
+                onChange={(e) => setReplyDraft(e.target.value)}
+                placeholder="Write a plain-text reply (zero links)…"
+                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={replying || !replyDraft.trim()}
+                className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
+              >
+                {replying ? '…' : 'Reply'}
+              </button>
+            </form>
+          )}
+          {replyError && <p className="mt-1 text-xs text-rose-400">{replyError}</p>}
+        </div>
+      )}
+    </li>
+  );
+}

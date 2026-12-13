@@ -1,0 +1,665 @@
+import { joinRoom, type DataPayload, type Room } from 'trystero/nostr';
+import { db, getSettings, runLruEviction } from './db';
+import type { ActiveIdentity } from './keystore';
+import { buildReportTemplate } from './moderation';
+import { buildRanges, diffRanges } from './negentropy';
+import { sanitizePostText } from './sanitizer';
+import { DEFAULT_NOSTR_RELAYS, GLOBAL_LOBBY_SHARD } from './shards';
+import type {
+  MeshStatus,
+  NegentropyPayload,
+  NostrEvent,
+  ReportCategory,
+  WorkerRequest,
+  WorkerResponse,
+} from '../types/nostr';
+
+const APP_ID = 'project-tweeter-p2p-v1';
+const LEADER_LOCK_NAME = 'project-tweeter-mesh-leader-v1';
+const BROADCAST_CHANNEL_NAME = 'project-tweeter-tabs-v1';
+const MAX_BATCH_EVENTS = 12;
+const PEER_BAN_THRESHOLD = -10;
+const PEER_BAN_DURATION_MS = 15 * 60 * 1000;
+const MAX_BANNED_MAP_SIZE = 1000;
+const MAX_EVENTS_PER_MIN_PER_PEER = 60;
+const MAX_NEG_ROUNDS_PER_MIN = 8;
+const MAX_NEG_RANGES_PER_MSG = 16;
+const WORKER_TIMEOUT_MS = 15_000;
+
+type StatusListener = (status: MeshStatus) => void;
+
+// Broadcast only eventId across tabs so the leader reads verified events from IndexedDB
+interface TabBroadcast {
+  type: 'PUBLISH_EVENT_ID' | 'STATUS_UPDATE';
+  eventId?: string;
+  status?: MeshStatus;
+}
+
+class MeshController {
+  private worker: Worker;
+  private pending = new Map<
+    string,
+    { resolve: (res: WorkerResponse) => void; reject: (err: Error) => void; timer: number }
+  >();
+  private channel: BroadcastChannel;
+  private rooms = new Map<string, Room>();
+  private sendBatchMap = new Map<string, (payload: { events: NostrEvent[] }, targetPeer?: string) => void>();
+  private sendNegMap = new Map<string, (payload: NegentropyPayload, targetPeer?: string) => void>();
+  private peers = new Set<string>();
+  private bannedPeers = new Map<string, number>();
+  private peerIngressCounts = new Map<string, { windowStart: number; count: number }>();
+  private peerNegCounts = new Map<string, { windowStart: number; count: number }>();
+  private isLeader = false;
+  private statusListeners = new Set<StatusListener>();
+  private started = false;
+  private myPubkey?: string;
+  private activeRelays: string[] = DEFAULT_NOSTR_RELAYS;
+  private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
+
+  constructor() {
+    this.worker = new Worker(new URL('../worker/crypto.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+
+    this.worker.onmessage = (msg: MessageEvent<WorkerResponse>) => {
+      const entry = this.pending.get(msg.data.requestId);
+      if (entry) {
+        clearTimeout(entry.timer);
+        this.pending.delete(msg.data.requestId);
+        entry.resolve(msg.data);
+      }
+    };
+
+    this.worker.onerror = (err) => {
+      const error = new Error(err.message || 'Crypto worker error');
+      for (const [id, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.reject(error);
+        this.pending.delete(id);
+      }
+    };
+
+    this.channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    this.channel.onmessage = async (ev: MessageEvent<TabBroadcast>) => {
+      const data = ev.data;
+      if (data.type === 'PUBLISH_EVENT_ID' && data.eventId && this.isLeader) {
+        // Load verified event from IndexedDB — never trust raw BroadcastChannel payloads
+        const stored = await db.events.get(data.eventId);
+        if (stored && stored.kind !== 10000) {
+          const { id, pubkey, created_at, kind, tags, content, sig } = stored;
+          this.gossipEvents([{ id, pubkey, created_at, kind, tags, content, sig }]);
+        }
+      } else if (data.type === 'STATUS_UPDATE' && data.status && !this.isLeader) {
+        this.emitStatus(data.status);
+      }
+    };
+  }
+
+  public setMyPubkey(pubkey: string) {
+    this.myPubkey = pubkey;
+  }
+
+  public getStatus(): MeshStatus {
+    return {
+      isLeader: this.isLeader,
+      shards: Array.from(this.rooms.keys()),
+      peerCount: this.peers.size,
+      peers: Array.from(this.peers),
+      relays: this.activeRelays,
+      mode: this.mode,
+    };
+  }
+
+  public onStatus(listener: StatusListener): () => void {
+    this.statusListeners.add(listener);
+    listener(this.getStatus());
+    return () => this.statusListeners.delete(listener);
+  }
+
+  private emitStatus(override?: MeshStatus) {
+    const status = override ?? this.getStatus();
+    for (const listener of this.statusListeners) {
+      listener(status);
+    }
+    if (this.isLeader) {
+      this.channel.postMessage({ type: 'STATUS_UPDATE', status } satisfies TabBroadcast);
+    }
+  }
+
+  private isPeerBanned(peerId: string): boolean {
+    const until = this.bannedPeers.get(peerId);
+    if (!until) return false;
+    if (until > Date.now()) return true;
+    this.bannedPeers.delete(peerId);
+    return false;
+  }
+
+  private closePeerConnection(peerId: string) {
+    for (const room of this.rooms.values()) {
+      const pc = room.getPeers()[peerId];
+      if (pc) {
+        try {
+          pc.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    }
+  }
+
+  private callWorker(req: WorkerRequest): Promise<WorkerResponse> {
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(req.requestId);
+        reject(new Error('Crypto worker request timed out'));
+      }, WORKER_TIMEOUT_MS);
+
+      this.pending.set(req.requestId, { resolve, reject, timer });
+      this.worker.postMessage(req);
+    });
+  }
+
+  public start() {
+    if (this.started) return;
+    this.started = true;
+
+    if (typeof navigator !== 'undefined' && 'locks' in navigator) {
+      navigator.locks.request(LEADER_LOCK_NAME, () => {
+        void this.becomeLeader();
+        return new Promise<void>(() => {});
+      });
+    } else {
+      void this.becomeLeader();
+    }
+  }
+
+  private async becomeLeader() {
+    this.isLeader = true;
+    const settings = await getSettings();
+
+    const now = Date.now();
+    const scores = await db.peer_scores.toArray();
+    for (const s of scores) {
+      if (s.bannedUntil && s.bannedUntil > now) {
+        this.bannedPeers.set(s.peerId, s.bannedUntil);
+      }
+    }
+
+    if (settings.useWsRelayFallback && settings.wsRelayFallbackUrl.trim()) {
+      this.activeRelays = [settings.wsRelayFallbackUrl.trim()];
+      this.mode = 'ws-fallback';
+    } else {
+      this.activeRelays = DEFAULT_NOSTR_RELAYS;
+      this.mode = 'nostr-relays';
+    }
+
+    this.joinShard(GLOBAL_LOBBY_SHARD);
+
+    setInterval(() => {
+      void runLruEviction(this.myPubkey);
+      // Sweep expired ban entries
+      const t = Date.now();
+      for (const [pid, until] of this.bannedPeers) {
+        if (until <= t) this.bannedPeers.delete(pid);
+      }
+    }, 10 * 60 * 1000);
+
+    this.emitStatus();
+  }
+
+  public joinShard(shardId: string) {
+    if (!this.isLeader || this.rooms.has(shardId)) return;
+
+    const room = joinRoom(
+      {
+        appId: APP_ID,
+        relayUrls: this.activeRelays,
+      },
+      shardId
+    );
+
+    const [rawSendBatch, rawOnBatch] = room.makeAction<DataPayload>('ev-batch');
+    const [rawSendNeg, rawOnNeg] = room.makeAction<DataPayload>('neg-sync');
+
+    const sendBatch = (payload: { events: NostrEvent[] }, targetPeer?: string) => {
+      void rawSendBatch(payload as unknown as DataPayload, targetPeer);
+    };
+    const onBatch = (cb: (payload: { events: NostrEvent[] }, peerId: string) => void) => {
+      rawOnBatch((data, peerId) => cb(data as unknown as { events: NostrEvent[] }, peerId));
+    };
+    const sendNeg = (payload: NegentropyPayload, targetPeer?: string) => {
+      void rawSendNeg(payload as unknown as DataPayload, targetPeer);
+    };
+    const onNeg = (cb: (payload: NegentropyPayload, peerId: string) => void) => {
+      rawOnNeg((data, peerId) => cb(data as unknown as NegentropyPayload, peerId));
+    };
+
+    this.rooms.set(shardId, room);
+    this.sendBatchMap.set(shardId, sendBatch);
+    this.sendNegMap.set(shardId, sendNeg);
+
+    room.onPeerJoin(async (peerId) => {
+      if (this.isPeerBanned(peerId)) {
+        this.closePeerConnection(peerId);
+        return;
+      }
+
+      this.peers.add(peerId);
+      this.emitStatus();
+
+      const now = Math.floor(Date.now() / 1000);
+      const since = now - 7 * 86400;
+      const localItems = await db.events
+        .where('created_at')
+        .between(since, now + 300, true, true)
+        .filter((e) => e.kind !== 10000)
+        .toArray();
+
+      const ranges = buildRanges(
+        localItems.map((e) => ({ id: e.id, created_at: e.created_at })),
+        since,
+        now,
+        4
+      );
+      sendNeg({ type: 'ranges', ranges }, peerId);
+    });
+
+    room.onPeerLeave((peerId) => {
+      this.peers.delete(peerId);
+      // Prune per-peer counters to prevent unbounded memory growth
+      this.peerIngressCounts.delete(peerId);
+      this.peerNegCounts.delete(peerId);
+      this.emitStatus();
+    });
+
+    onNeg(async (payload, peerId) => {
+      if (this.isPeerBanned(peerId)) {
+        this.closePeerConnection(peerId);
+        return;
+      }
+
+      const nowMs = Date.now();
+      const negWin = this.peerNegCounts.get(peerId) ?? { windowStart: nowMs, count: 0 };
+      if (nowMs - negWin.windowStart > 60_000) {
+        negWin.windowStart = nowMs;
+        negWin.count = 0;
+      }
+      if (negWin.count >= MAX_NEG_ROUNDS_PER_MIN) {
+        await this.penalizePeer(peerId, 3);
+        return;
+      }
+      negWin.count += 1;
+      this.peerNegCounts.set(peerId, negWin);
+
+      const now = Math.floor(Date.now() / 1000);
+      const since = now - 7 * 86400;
+
+      if (payload?.type === 'ranges' && Array.isArray(payload.ranges)) {
+        if (payload.ranges.length === 0 || payload.ranges.length > MAX_NEG_RANGES_PER_MSG) {
+          await this.penalizePeer(peerId, 3);
+          return;
+        }
+
+        const validRanges = payload.ranges.filter(
+          (r) =>
+            r &&
+            typeof r.minTime === 'number' &&
+            typeof r.maxTime === 'number' &&
+            r.minTime <= r.maxTime &&
+            r.minTime >= since - 3600 &&
+            r.maxTime <= now + 600 &&
+            typeof r.count === 'number' &&
+            r.count >= 0
+        );
+        if (validRanges.length === 0) return;
+
+        // Query ONLY the tight [minT, maxT] slice requested (avoids full 7-day table scan)
+        const sliceMin = Math.min(...validRanges.map((r) => r.minTime));
+        const sliceMax = Math.max(...validRanges.map((r) => r.maxTime));
+
+        const localItems = await db.events
+          .where('created_at')
+          .between(sliceMin, sliceMax, true, true)
+          .filter((e) => e.kind !== 10000)
+          .toArray();
+
+        const { subRanges, localIdsToSend } = diffRanges(
+          localItems.map((e) => ({ id: e.id, created_at: e.created_at })),
+          validRanges,
+          MAX_NEG_RANGES_PER_MSG,
+          64
+        );
+
+        if (subRanges.length > 0) {
+          sendNeg({ type: 'ranges', ranges: subRanges }, peerId);
+        }
+        if (localIdsToSend.length > 0) {
+          sendNeg({ type: 'ids', ids: localIdsToSend }, peerId);
+        }
+      } else if (payload?.type === 'ids' && Array.isArray(payload.ids)) {
+        const missing: string[] = [];
+        for (const id of payload.ids.slice(0, 64)) {
+          if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) continue;
+          const exists = await db.events.get(id);
+          if (!exists) missing.push(id);
+        }
+        if (missing.length > 0) {
+          sendNeg({ type: 'want_ids', ids: missing }, peerId);
+        }
+      } else if (payload?.type === 'want_ids' && Array.isArray(payload.ids)) {
+        const safeIds = payload.ids
+          .slice(0, 36)
+          .filter((id): id is string => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id));
+        if (safeIds.length === 0) return;
+
+        const found = await db.events.bulkGet(safeIds);
+        // Never serve private kind: 10000 mute lists to peers
+        const wireEvents: NostrEvent[] = found
+          .filter((e): e is NonNullable<typeof e> => Boolean(e) && e!.kind !== 10000)
+          .map(({ id, pubkey, created_at, kind, tags, content, sig }) => ({
+            id,
+            pubkey,
+            created_at,
+            kind,
+            tags,
+            content,
+            sig,
+          }));
+
+        for (let i = 0; i < wireEvents.length; i += MAX_BATCH_EVENTS) {
+          sendBatch({ events: wireEvents.slice(i, i + MAX_BATCH_EVENTS) }, peerId);
+        }
+      }
+    });
+
+    onBatch(async (payload, peerId) => {
+      if (this.isPeerBanned(peerId)) {
+        this.closePeerConnection(peerId);
+        return;
+      }
+
+      if (!Array.isArray(payload?.events) || payload.events.length === 0) return;
+
+      const nowMs = Date.now();
+      const ingress = this.peerIngressCounts.get(peerId) ?? { windowStart: nowMs, count: 0 };
+      if (nowMs - ingress.windowStart > 60_000) {
+        ingress.windowStart = nowMs;
+        ingress.count = 0;
+      }
+      if (ingress.count + payload.events.length > MAX_EVENTS_PER_MIN_PER_PEER * 2) {
+        await this.penalizePeer(peerId, 4);
+        return;
+      }
+      ingress.count += payload.events.length;
+      this.peerIngressCounts.set(peerId, ingress);
+
+      try {
+        const res = await this.callWorker({
+          type: 'INGEST_EVENTS',
+          requestId: crypto.randomUUID(),
+          events: payload.events.slice(0, 50),
+          peerId,
+          myPubkey: this.myPubkey,
+        });
+
+        if (res.type === 'INGEST_RESULT') {
+          if (res.peerPenalty > 0) {
+            await this.penalizePeer(peerId, res.peerPenalty);
+          }
+          if (res.accepted.length > 0) {
+            this.gossipEvents(res.accepted, peerId);
+          }
+        }
+      } catch {
+        // Worker timeout or error; ignore batch safely
+      }
+    });
+  }
+
+  private async penalizePeer(peerId: string, points: number) {
+    const existing = await db.peer_scores.get(peerId);
+    const nextScore = (existing?.score ?? 0) - points;
+    const bannedUntil =
+      nextScore <= PEER_BAN_THRESHOLD ? Date.now() + PEER_BAN_DURATION_MS : existing?.bannedUntil;
+
+    await db.peer_scores.put({
+      peerId,
+      score: nextScore,
+      lastSeen: Date.now(),
+      bannedUntil,
+    });
+
+    if (nextScore <= PEER_BAN_THRESHOLD && bannedUntil) {
+      if (this.bannedPeers.size >= MAX_BANNED_MAP_SIZE) {
+        const oldest = this.bannedPeers.keys().next().value;
+        if (oldest) this.bannedPeers.delete(oldest);
+      }
+      this.bannedPeers.set(peerId, bannedUntil);
+      this.peers.delete(peerId);
+      this.closePeerConnection(peerId);
+      this.emitStatus();
+    }
+  }
+
+  private gossipEvents(events: NostrEvent[], excludePeerId?: string) {
+    const publicEvents = events.filter((e) => e.kind !== 10000);
+    if (publicEvents.length === 0) return;
+
+    for (const [, sendBatch] of this.sendBatchMap) {
+      for (const peerId of this.peers) {
+        if (peerId === excludePeerId || this.isPeerBanned(peerId)) continue;
+        for (let i = 0; i < publicEvents.length; i += MAX_BATCH_EVENTS) {
+          sendBatch({ events: publicEvents.slice(i, i + MAX_BATCH_EVENTS) }, peerId);
+        }
+      }
+    }
+  }
+
+  private async signAndBroadcast(
+    template: { kind: number; created_at: number; tags: string[][]; content: string },
+    identity: ActiveIdentity,
+    minePowBits = 0
+  ): Promise<NostrEvent> {
+    let signed: NostrEvent;
+
+    if (identity.mode === 'nip07' && window.nostr) {
+      signed = await window.nostr.signEvent(template);
+      await this.callWorker({
+        type: 'INGEST_EVENTS',
+        requestId: crypto.randomUUID(),
+        events: [signed],
+        peerId: 'local',
+        myPubkey: identity.pubkey,
+      });
+    } else {
+      const res = await this.callWorker({
+        type: 'SIGN_EVENT',
+        requestId: crypto.randomUUID(),
+        template,
+        minePowBits,
+        myPubkey: identity.pubkey,
+      });
+      if (res.type !== 'SIGN_RESULT' || !res.event) {
+        throw new Error(res.type === 'SIGN_RESULT' ? res.error : 'Signing failed');
+      }
+      signed = res.event;
+    }
+
+    if (signed.kind !== 10000) {
+      if (this.isLeader) {
+        this.gossipEvents([signed]);
+      } else {
+        this.channel.postMessage({ type: 'PUBLISH_EVENT_ID', eventId: signed.id } satisfies TabBroadcast);
+      }
+    }
+
+    return signed;
+  }
+
+  public async publishPost(
+    content: string,
+    identity: ActiveIdentity,
+    replyTo?: { id: string; pubkey: string }
+  ): Promise<NostrEvent> {
+    const check = sanitizePostText(content);
+    if (!check.ok || !check.normalized) {
+      throw new Error(check.reason ?? 'Invalid post content');
+    }
+
+    const tags: string[][] = [];
+    if (replyTo) {
+      tags.push(['e', replyTo.id, '', 'reply']);
+      tags.push(['p', replyTo.pubkey]);
+    }
+
+    const settings = await getSettings();
+    const powBits = settings.requirePowForUnknown ? settings.humanPowBits : 0;
+
+    return this.signAndBroadcast(
+      {
+        kind: 1,
+        created_at: Math.floor(Date.now() / 1000),
+        tags,
+        content: check.normalized,
+      },
+      identity,
+      powBits
+    );
+  }
+
+  public async publishRepost(original: NostrEvent, identity: ActiveIdentity): Promise<NostrEvent> {
+    return this.signAndBroadcast(
+      {
+        kind: 6,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [
+          ['e', original.id],
+          ['p', original.pubkey],
+        ],
+        content: JSON.stringify(original),
+      },
+      identity
+    );
+  }
+
+  public async publishProfile(
+    name: string,
+    about: string,
+    identity: ActiveIdentity
+  ): Promise<NostrEvent> {
+    const cleanName = name.trim() ? sanitizePostText(name) : { ok: true, normalized: '' };
+    const cleanAbout = about.trim() ? sanitizePostText(about) : { ok: true, normalized: '' };
+    if (!cleanName.ok) throw new Error(cleanName.reason);
+    if (!cleanAbout.ok) throw new Error(cleanAbout.reason);
+
+    return this.signAndBroadcast(
+      {
+        kind: 0,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [],
+        content: JSON.stringify({
+          name: (cleanName.normalized ?? '').slice(0, 64),
+          about: (cleanAbout.normalized ?? '').slice(0, 240),
+        }),
+      },
+      identity
+    );
+  }
+
+  public async followPubkey(
+    targetPubkey: string,
+    identity: ActiveIdentity,
+    marker?: string
+  ): Promise<void> {
+    const existingEdges = await db.follows.where('follower').equals(identity.pubkey).toArray();
+    if (existingEdges.some((e) => e.target === targetPubkey)) return;
+
+    const nextEdges = [...existingEdges, { target: targetPubkey, marker }];
+    const tags = nextEdges.map((e) =>
+      e.marker ? ['p', e.target, '', e.marker] : ['p', e.target]
+    );
+
+    await this.signAndBroadcast(
+      {
+        kind: 3,
+        created_at: Math.floor(Date.now() / 1000),
+        tags,
+        content: '',
+      },
+      identity
+    );
+  }
+
+  public async toggleFollow(
+    targetPubkey: string,
+    identity: ActiveIdentity,
+    marker?: string
+  ): Promise<boolean> {
+    const existingEdges = await db.follows.where('follower').equals(identity.pubkey).toArray();
+    const alreadyFollowing = existingEdges.some((e) => e.target === targetPubkey);
+
+    const nextEdges = alreadyFollowing
+      ? existingEdges.filter((e) => e.target !== targetPubkey)
+      : [...existingEdges, { target: targetPubkey, marker }];
+
+    const tags = nextEdges.map((e) =>
+      e.marker ? ['p', e.target, '', e.marker] : ['p', e.target]
+    );
+
+    await this.signAndBroadcast(
+      {
+        kind: 3,
+        created_at: Math.floor(Date.now() / 1000),
+        tags,
+        content: '',
+      },
+      identity
+    );
+
+    return !alreadyFollowing;
+  }
+
+  public async publishReport(
+    targetPubkey: string,
+    category: ReportCategory,
+    identity: ActiveIdentity,
+    targetEventId?: string
+  ): Promise<NostrEvent> {
+    const template = buildReportTemplate(targetPubkey, category, targetEventId);
+    return this.signAndBroadcast(template, identity);
+  }
+
+  /**
+   * Encrypts & signs kind: 10000 inside the Web Worker (or via NIP-07 nip44),
+   * keeping kind: 10000 strictly excluded from public shard gossip.
+   */
+  public async syncMuteList(identity: ActiveIdentity): Promise<NostrEvent | null> {
+    if (identity.mode === 'nip07' && window.nostr?.nip44) {
+      const entries = await db.blacklist.toArray();
+      const privateTags = entries.map((e) =>
+        e.type === 'pubkey' ? ['p', e.key] : e.type === 'event' ? ['e', e.key] : ['word', e.key]
+      );
+      const encrypted = await window.nostr.nip44.encrypt(
+        identity.pubkey,
+        JSON.stringify(privateTags)
+      );
+      return this.signAndBroadcast(
+        { kind: 10000, created_at: Math.floor(Date.now() / 1000), tags: [], content: encrypted },
+        identity
+      );
+    }
+
+    if (identity.mode === 'local-webcrypto') {
+      const res = await this.callWorker({
+        type: 'SYNC_ENCRYPTED_MUTE_LIST',
+        requestId: crypto.randomUUID(),
+        myPubkey: identity.pubkey,
+      });
+      return res.type === 'SIGN_RESULT' ? (res.event ?? null) : null;
+    }
+
+    return null;
+  }
+}
+
+export const mesh = new MeshController();

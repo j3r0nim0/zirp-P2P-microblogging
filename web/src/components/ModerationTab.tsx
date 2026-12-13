@@ -1,0 +1,230 @@
+import { useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { Ban, Shield, Sliders, Trash2, Users } from 'lucide-react';
+import { db, updateSettings } from '../lib/db';
+import type { ActiveIdentity } from '../lib/keystore';
+import { mesh } from '../lib/mesh';
+import {
+  addToLocalBlacklist,
+  removeFromLocalBlacklist,
+  subscribeModPack,
+  unsubscribeModPack,
+} from '../lib/moderation';
+import type { AppSettings } from '../types/nostr';
+
+interface ModerationTabProps {
+  settings: AppSettings;
+  identity: ActiveIdentity | null;
+}
+
+export function ModerationTab({ settings, identity }: ModerationTabProps) {
+  const [wordInput, setWordInput] = useState('');
+  const [modPubkey, setModPubkey] = useState('');
+  const [modName, setModName] = useState('');
+  const [wsUrl, setWsUrl] = useState(settings.wsRelayFallbackUrl);
+
+  const blacklist = useLiveQuery(() => db.blacklist.toArray(), [], []);
+  const modPacks = useLiveQuery(() => db.mod_packs.toArray(), [], []);
+
+  async function handleAddKeyword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!wordInput.trim()) return;
+    await addToLocalBlacklist(wordInput, 'word');
+    if (identity) await mesh.syncMuteList(identity);
+    setWordInput('');
+  }
+
+  async function handleAddModPack(e: React.FormEvent) {
+    e.preventDefault();
+    if (modPubkey.trim().length < 16) return;
+    await subscribeModPack(modPubkey, modName);
+    setModPubkey('');
+    setModName('');
+  }
+
+  async function handleRemoveBlacklist(key: string) {
+    await removeFromLocalBlacklist(key);
+    if (identity) await mesh.syncMuteList(identity);
+  }
+
+  return (
+    <div className="space-y-6 p-4 text-sm">
+      {/* Anti-Sybil & Bot Settings */}
+      <section className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+        <h3 className="flex items-center gap-2 font-semibold text-zinc-100">
+          <Sliders className="h-4 w-4 text-sky-400" />
+          Anti-Sybil, PoW &amp; Bot Controls
+        </h3>
+
+        <div className="mt-3 space-y-3 text-xs">
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-zinc-300">Hide unfollowed bots (Human-first default)</span>
+            <input
+              type="checkbox"
+              checked={settings.hideUnfollowedBots}
+              onChange={(e) => updateSettings({ hideUnfollowedBots: e.target.checked })}
+              className="h-4 w-4 accent-sky-500"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-zinc-300">Allow unfollowed bot discovery over gossip</span>
+            <input
+              type="checkbox"
+              checked={settings.enableBotDiscovery}
+              onChange={(e) => updateSettings({ enableBotDiscovery: e.target.checked })}
+              className="h-4 w-4 accent-sky-500"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-zinc-300">
+              Require NIP-13 PoW for unknown keys ({settings.humanPowBits}b human / {settings.botPowBits}b bot)
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.requirePowForUnknown}
+              onChange={(e) => updateSettings({ requirePowForUnknown: e.target.checked })}
+              className="h-4 w-4 accent-sky-500"
+            />
+          </label>
+
+          <div className="border-t border-zinc-800 pt-3">
+            <label className="flex items-center justify-between gap-3">
+              <span className="text-zinc-300">Use self-hosted WebSocket signaling fallback</span>
+              <input
+                type="checkbox"
+                checked={settings.useWsRelayFallback}
+                onChange={(e) => updateSettings({ useWsRelayFallback: e.target.checked })}
+                className="h-4 w-4 accent-sky-500"
+              />
+            </label>
+            <div className="mt-2 flex gap-2">
+              <input
+                type="text"
+                value={wsUrl}
+                onChange={(e) => setWsUrl(e.target.value)}
+                placeholder="wss://relay.yourdomain.example"
+                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => updateSettings({ wsRelayFallbackUrl: wsUrl })}
+                className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
+              >
+                Save URL
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Personal Inbound Blacklist (kind: 10000) */}
+      <section className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+        <h3 className="flex items-center gap-2 font-semibold text-zinc-100">
+          <Ban className="h-4 w-4 text-rose-400" />
+          Personal Inbound Blacklist (NIP-44 Encrypted)
+        </h3>
+        <p className="mt-1 text-xs text-zinc-400">
+          Packets matching any muted pubkey, thread, or keyword are dropped in the worker—never stored or relayed.
+        </p>
+
+        <form onSubmit={handleAddKeyword} className="mt-3 flex gap-2">
+          <input
+            type="text"
+            value={wordInput}
+            onChange={(e) => setWordInput(e.target.value)}
+            placeholder="Mute a keyword…"
+            className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded-lg bg-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/30"
+          >
+            Mute Word
+          </button>
+        </form>
+
+        {blacklist.length > 0 && (
+          <ul className="mt-3 divide-y divide-zinc-800/70">
+            {blacklist.map((entry) => (
+              <li key={entry.key} className="flex items-center justify-between py-2 text-xs">
+                <div className="flex items-center gap-2 truncate">
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
+                    {entry.type}
+                  </span>
+                  <span className="truncate font-mono text-zinc-200">{entry.key}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleRemoveBlacklist(entry.key)}
+                  className="text-zinc-500 hover:text-rose-400"
+                  title="Unmute"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {/* Subscribable Community Mod Packs (NIP-32 kind: 1985) */}
+      <section className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+        <h3 className="flex items-center gap-2 font-semibold text-zinc-100">
+          <Shield className="h-4 w-4 text-emerald-400" />
+          Community Mod Packs (NIP-32)
+        </h3>
+        <p className="mt-1 text-xs text-zinc-400">
+          Subscribe to trusted moderator pubkeys to automatically quarantine labeled spam or disguised bots. Unsubscribing reverses their labels immediately.
+        </p>
+
+        <form onSubmit={handleAddModPack} className="mt-3 flex flex-col gap-2 sm:flex-row">
+          <input
+            type="text"
+            value={modName}
+            onChange={(e) => setModName(e.target.value)}
+            placeholder="Label (e.g. Anti-Spam Pack)"
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none sm:w-40"
+          />
+          <input
+            type="text"
+            value={modPubkey}
+            onChange={(e) => setModPubkey(e.target.value)}
+            placeholder="Moderator hex pubkey…"
+            className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded-lg bg-emerald-500/20 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30"
+          >
+            Subscribe
+          </button>
+        </form>
+
+        {modPacks.length > 0 && (
+          <ul className="mt-3 divide-y divide-zinc-800/70">
+            {modPacks.map((pack) => (
+              <li key={pack.pubkey} className="flex items-center justify-between py-2 text-xs">
+                <div className="flex items-center gap-2 truncate">
+                  <Users className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="font-medium text-zinc-200">{pack.name}</span>
+                  <span className="truncate font-mono text-zinc-500">
+                    {pack.pubkey.slice(0, 12)}…
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => unsubscribeModPack(pack.pubkey)}
+                  className="text-zinc-500 hover:text-rose-400"
+                >
+                  Unsubscribe
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+}
