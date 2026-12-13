@@ -8,6 +8,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use futures_util::SinkExt;
 use k256::schnorr::SigningKey;
 use rand::RngCore;
 use regex::Regex;
@@ -17,10 +18,11 @@ use std::{
     collections::VecDeque,
     net::SocketAddr,
     sync::{Arc, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, RwLock, Semaphore};
-use tracing::info;
+use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
+use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
 const MAX_RAW_INPUT_BYTES: usize = 4096;
@@ -172,15 +174,18 @@ fn sanitize_text(raw: &str) -> Result<String, &'static str> {
     Ok(normalized)
 }
 
-/// Signs a spec-compliant Nostr NIP-01 `kind: 1` bot event using BIP-340 `sign_raw`
+/// Signs a spec-compliant Nostr NIP-01 event using BIP-340 `sign_raw`
 /// (signs the raw 32-byte SHA-256 event ID directly without double-hashing).
-fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'static str> {
+fn sign_nostr_event(
+    state: &SeedState,
+    kind: u16,
+    tags: Vec<Vec<String>>,
+    content: String,
+) -> Result<NostrEvent, &'static str> {
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let kind: u16 = 1;
-    let tags = vec![vec!["bot".to_string(), "true".to_string()]];
 
     let serialized = serde_json::to_string(&(0u8, &state.pubkey_hex, created_at, kind, &tags, &content))
         .map_err(|_| "Failed to serialize NIP-01 event")?;
@@ -205,6 +210,81 @@ fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'st
         content,
         sig: hex::encode(sig.to_bytes()),
     })
+}
+
+fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'static str> {
+    sign_nostr_event(
+        state,
+        1,
+        vec![
+            vec!["bot".to_string(), "true".to_string()],
+            vec!["t".to_string(), "tweeter-bot".to_string()],
+        ],
+        content,
+    )
+}
+
+fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str> {
+    let raw_name = std::env::var("SEED_BOT_NAME").unwrap_or_else(|_| "TweeterSeedBot".to_string());
+    let raw_about = std::env::var("SEED_BOT_ABOUT")
+        .unwrap_or_else(|_| "Automated plain-text feed from a Project Tweeter seed node.".to_string());
+    let name = sanitize_text(&raw_name).unwrap_or_else(|_| "TweeterSeedBot".to_string());
+    let about = sanitize_text(&raw_about)
+        .unwrap_or_else(|_| "Automated plain-text feed.".to_string());
+
+    let content = serde_json::json!({
+        "name": name,
+        "about": about,
+        "bot": true,
+    })
+    .to_string();
+
+    sign_nostr_event(
+        state,
+        0,
+        vec![
+            vec!["bot".to_string(), "true".to_string()],
+            vec!["t".to_string(), "tweeter-bot".to_string()],
+        ],
+        content,
+    )
+}
+
+async fn relay_publisher_loop(
+    relay_url: String,
+    profile_event: NostrEvent,
+    mut rx: broadcast::Receiver<NostrEvent>,
+) {
+    loop {
+        match tokio_tungstenite::connect_async(&relay_url).await {
+            Ok((mut ws, _)) => {
+                info!("Connected to Nostr relay {relay_url}");
+                if let Ok(msg) = serde_json::to_string(&serde_json::json!(["EVENT", profile_event])) {
+                    if ws.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                }
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            if let Ok(msg) = serde_json::to_string(&serde_json::json!(["EVENT", ev])) {
+                                if ws.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            }
+            Err(err) => {
+                warn!("Relay {relay_url} connection failed: {err}");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
 }
 
 async fn dashboard(
@@ -368,6 +448,22 @@ async fn main() {
         ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
     });
 
+    if let Ok(profile_ev) = build_bot_profile_event(&state) {
+        {
+            let mut cache = state.cache.write().await;
+            cache.push_back(profile_ev.clone());
+        }
+        let relays_raw = std::env::var("SEED_RELAYS").unwrap_or_default();
+        for relay in relays_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|r| r.starts_with("wss://") || r.starts_with("ws://"))
+        {
+            let rx = state.tx.subscribe();
+            tokio::spawn(relay_publisher_loop(relay.to_string(), profile_ev.clone(), rx));
+        }
+    }
+
     let app = Router::new()
         .route("/", get(dashboard))
         .route("/health", get(health))
@@ -439,13 +535,24 @@ mod tests {
         let ev = sign_bot_event(&state, "Market update: calm waters.".to_string()).unwrap();
         assert_eq!(ev.kind, 1);
         assert_eq!(ev.pubkey, state.pubkey_hex);
-        assert_eq!(ev.tags, vec![vec!["bot".to_string(), "true".to_string()]]);
+        assert_eq!(
+            ev.tags,
+            vec![
+                vec!["bot".to_string(), "true".to_string()],
+                vec!["t".to_string(), "tweeter-bot".to_string()],
+            ]
+        );
 
         let id_bytes = hex::decode(&ev.id).unwrap();
         let sig_bytes = hex::decode(&ev.sig).unwrap();
         let sig = Signature::try_from(sig_bytes.as_slice()).unwrap();
         let vk = VerifyingKey::from_bytes(&hex::decode(&ev.pubkey).unwrap()).unwrap();
         assert!(vk.verify_raw(&id_bytes, &sig).is_ok());
+
+        let prof = build_bot_profile_event(&state).unwrap();
+        assert_eq!(prof.kind, 0);
+        let parsed: serde_json::Value = serde_json::from_str(&prof.content).unwrap();
+        assert_eq!(parsed["bot"], true);
     }
 
     #[test]

@@ -11,7 +11,7 @@ const WELCOME_MESSAGES = [
   'Welcome to Tweeter P2P! There is no central server or global firehose here—your feed is 100% Web of Trust (people you follow and friends-of-friends). Unfollow me anytime once you have added your friends.',
   'Your account lives in this browser. Open your key button in the top-right to set a display name, copy your ?follow= invite link, or back up your secret key (nsec) so you can restore your account on any mirror.',
   'Privacy note: Peer-to-peer WebRTC connections reveal your IP address to connected peers. If you want to separate your IP from your account, use a trusted VPN before connecting.',
-  'All posts are plain text with zero links. You can mute keywords or accounts privately, flag spam in the Safety tab, and follow automated feeds in the Bots tab.',
+  'All posts are plain text with zero links. You can flag spam on any post, manage mutes and mod packs in the Safety tab, and follow automated feeds in the Bots tab.',
 ];
 
 /**

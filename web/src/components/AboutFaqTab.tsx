@@ -56,8 +56,9 @@ export function AboutFaqTab() {
             ingesting events from peers.
           </li>
           <li>
-            <strong>2-Hop Web of Trust:</strong> Your client prioritizes authors you follow (1-hop)
-            and authors they follow (2-hop) to filter out Sybil spam without central moderators.
+            <strong>2-Hop Web of Trust:</strong> Your client exclusively shows authors you follow
+            (1-hop) and authors they follow (2-hop) to filter out Sybil spam without central
+            moderators.
           </li>
           <li>
             <strong>NIP-13 Proof-of-Work &amp; rate limits:</strong> Configurable PoW difficulty for

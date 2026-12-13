@@ -1,3 +1,4 @@
+import { SimplePool } from 'nostr-tools';
 import { joinRoom, type DataPayload, type Room } from 'trystero/nostr';
 import { db, getSettings, runLruEviction } from './db';
 import type { ActiveIdentity } from './keystore';
@@ -62,6 +63,7 @@ class MeshController {
   private activeRelays: string[] = DEFAULT_NOSTR_RELAYS;
   private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
   private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
+  private relayPool = new SimplePool();
 
   constructor() {
     this.worker = new Worker(new URL('../worker/crypto.worker.ts', import.meta.url), {
@@ -209,6 +211,11 @@ class MeshController {
         : DEFAULT_ICE_SERVERS;
 
     await this.joinWotShards();
+    void this.syncBotsFromRelays();
+
+    setInterval(() => {
+      void this.syncBotsFromRelays();
+    }, 60 * 1000);
 
     setInterval(() => {
       void runLruEviction(this.myPubkey);
@@ -232,6 +239,38 @@ class MeshController {
           this.joinShard(getAuthorShard(edge.target));
         }
       }
+    }
+  }
+
+  /**
+   * Fetches signed bot profiles (kind: 0) and bot posts (kind: 1) tagged
+   * `#t: ['tweeter-bot']` from active Nostr relays so headless seed-node bots
+   * appear in the Bots tab and Followed feeds.
+   */
+  public async syncBotsFromRelays() {
+    if (!this.isLeader || this.activeRelays.length === 0) return;
+    try {
+      const since = Math.floor(Date.now() / 1000) - 7 * 24 * 3600;
+      const events = await this.relayPool.querySync(this.activeRelays, {
+        kinds: [0, 1],
+        '#t': ['tweeter-bot'],
+        since,
+        limit: 100,
+      });
+      if (events.length === 0) return;
+
+      const res = await this.callWorker({
+        type: 'INGEST_EVENTS',
+        requestId: crypto.randomUUID(),
+        events: events as unknown as NostrEvent[],
+        peerId: 'nostr-relay-bots',
+        myPubkey: this.myPubkey,
+      });
+      if (res.type === 'INGEST_RESULT' && res.accepted.length > 0) {
+        this.gossipEvents(res.accepted);
+      }
+    } catch {
+      // Relay query is best-effort; WebRTC mesh remains primary
     }
   }
 

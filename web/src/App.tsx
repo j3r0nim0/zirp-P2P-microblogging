@@ -6,7 +6,6 @@ import {
   Ban,
   Bot,
   Check,
-  ChevronDown,
   Copy,
   HelpCircle,
   Home,
@@ -59,7 +58,7 @@ export default function App() {
   const [showComposeModal, setShowComposeModal] = useState(false);
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
-  const [showFriendsDrawer, setShowFriendsDrawer] = useState(false);
+  const [followingSubTab, setFollowingSubTab] = useState<'posts' | 'friends'>('posts');
   const [exportedNsec, setExportedNsec] = useState<string | null>(null);
   const [nsecCopied, setNsecCopied] = useState(false);
   const [importNsecInput, setImportNsecInput] = useState('');
@@ -469,6 +468,7 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setTab('following');
+                    setFollowingSubTab('friends');
                     setTimeout(() => followInputRef.current?.focus(), 50);
                   }}
                   className="rounded-full border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
@@ -516,44 +516,88 @@ export default function App() {
 
         {(tab === 'home' || tab === 'following') && (
           <>
-            {/* Feed Scope Sub-Header */}
-            <div className="border-b border-zinc-800/70 bg-zinc-950 px-4 py-2 text-[11px] text-zinc-400">
-              {tab === 'home'
-                ? 'Web of Trust · People you follow & friends-of-friends'
-                : 'Following · Only accounts you follow directly'}
+            {/* Feed Scope / Following Segmented Sub-Header */}
+            <div className="flex items-center justify-between gap-2 border-b border-zinc-800/70 bg-zinc-950 px-4 py-2 text-[11px] text-zinc-400">
+              {tab === 'home' ? (
+                <span>Web of Trust · People you follow &amp; friends-of-friends</span>
+              ) : (
+                <>
+                  <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900/70 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setFollowingSubTab('posts')}
+                      className={`rounded-md px-3 py-1 font-medium transition ${
+                        followingSubTab === 'posts'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Posts
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFollowingSubTab('friends')}
+                      className={`rounded-md px-3 py-1 font-medium transition ${
+                        followingSubTab === 'friends'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Friends ({followedSet.size})
+                    </button>
+                  </div>
+                  {followingSubTab === 'posts' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFollowingSubTab('friends');
+                        setTimeout(() => followInputRef.current?.focus(), 50);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-sky-400 hover:border-zinc-700"
+                    >
+                      <UserPlus className="h-3 w-3" />
+                      Add / QR
+                    </button>
+                  )}
+                </>
+              )}
             </div>
 
-            {/* Quick Follow-by-Key Bar in Following Tab */}
-            {tab === 'following' && (
-              <div className="space-y-2 border-b border-zinc-800/80 bg-zinc-900/30 px-4 py-3">
-                <form onSubmit={handleFollowByKey} className="flex gap-2">
-                  <input
-                    ref={followInputRef}
-                    type="text"
-                    value={followInput}
-                    onChange={(e) => setFollowInput(e.target.value)}
-                    placeholder="Paste friend's npub1… or hex pubkey"
-                    className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
-                  >
-                    <UserPlus className="h-3.5 w-3.5" />
-                    Follow
-                  </button>
-                </form>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
-                  <span>No central directory—share invite links or QR codes with friends.</span>
-                  <div className="flex flex-wrap items-center gap-3">
+            {/* Dedicated Friends View in Following Tab */}
+            {tab === 'following' && followingSubTab === 'friends' ? (
+              <div className="space-y-4 p-4">
+                <div className="space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-900/30 p-3">
+                  <form onSubmit={handleFollowByKey} className="flex gap-2">
+                    <input
+                      ref={followInputRef}
+                      type="text"
+                      value={followInput}
+                      onChange={(e) => setFollowInput(e.target.value)}
+                      placeholder="Paste friend's npub1… or hex pubkey"
+                      className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      Follow
+                    </button>
+                  </form>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                    <span>No central directory—share invite links or QR codes with friends.</span>
                     {identity && (
-                      <>
+                      <div className="flex items-center gap-3">
                         <button
                           type="button"
                           onClick={handleCopyFollowLink}
                           className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
                         >
-                          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                          {copied ? (
+                            <Check className="h-3 w-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
                           {copied ? 'Copied!' : 'Copy Invite Link'}
                         </button>
                         <button
@@ -565,134 +609,119 @@ export default function App() {
                           <QrCode className="h-3.5 w-3.5" />
                           Invite QR
                         </button>
-                      </>
+                      </div>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => setShowFriendsDrawer((v) => !v)}
-                      aria-expanded={showFriendsDrawer}
-                      className="inline-flex items-center gap-1 text-zinc-300 hover:text-zinc-100"
-                    >
-                      <Users className="h-3 w-3" />
-                      Manage Friends ({followedSet.size})
-                      <ChevronDown
-                        className={`h-3 w-3 transition-transform ${showFriendsDrawer ? 'rotate-180' : ''}`}
-                      />
-                    </button>
                   </div>
+                  {followError && <p className="text-xs text-rose-400">{followError}</p>}
                 </div>
-                {followError && <p className="text-xs text-rose-400">{followError}</p>}
 
-                {/* Collapsible Friends List (Unfollow + Mute/Unmute) */}
-                {showFriendsDrawer && (
-                  <div className="mt-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-2.5">
-                    {myFollowEdges.length === 0 ? (
-                      <p className="py-2 text-center text-xs text-zinc-500">
-                        You are not following anyone yet.
-                      </p>
-                    ) : (
-                      <ul className="divide-y divide-zinc-800/70">
-                        {myFollowEdges.map((edge) => {
-                          const prof = profilesMap.get(edge.target);
-                          const isMuted = mutedPubkeys.has(edge.target);
-                          const isGuide = edge.target === WELCOME_BOT_PUBKEY;
-                          return (
-                            <li
-                              key={edge.id}
-                              className="flex items-center justify-between gap-2 py-2 text-xs"
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="truncate font-medium text-zinc-100">
-                                    {formatHandle(prof?.name, edge.target)}
-                                  </span>
-                                  {isGuide && (
-                                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                                      Onboarding Guide
-                                    </span>
-                                  )}
-                                  {!isGuide && prof?.bot && (
-                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
-                                      BOT
-                                    </span>
-                                  )}
-                                  {isMuted && (
-                                    <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
-                                      Muted
-                                    </span>
-                                  )}
-                                </div>
-                                <span className="font-mono text-[11px] text-zinc-500">
-                                  {shortKey(edge.target)}
+                <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/20 px-3">
+                  {myFollowEdges.length === 0 ? (
+                    <p className="py-6 text-center text-xs text-zinc-500">
+                      You are not following anyone yet.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-zinc-800/70">
+                      {myFollowEdges.map((edge) => {
+                        const prof = profilesMap.get(edge.target);
+                        const isMuted = mutedPubkeys.has(edge.target);
+                        const isGuide = edge.target === WELCOME_BOT_PUBKEY;
+                        return (
+                          <li
+                            key={edge.id}
+                            className="flex items-center justify-between gap-2 py-3 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="truncate font-medium text-zinc-100">
+                                  {formatHandle(prof?.name, edge.target)}
                                 </span>
+                                {isGuide && (
+                                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                    Onboarding Guide
+                                  </span>
+                                )}
+                                {!isGuide && prof?.bot && (
+                                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                    BOT
+                                  </span>
+                                )}
+                                {isMuted && (
+                                  <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
+                                    Muted
+                                  </span>
+                                )}
                               </div>
+                              <span className="font-mono text-[11px] text-zinc-500">
+                                {shortKey(edge.target)}
+                              </span>
+                            </div>
 
-                              {identity && (
-                                <div className="flex shrink-0 items-center gap-1.5">
-                                  {!isGuide && (
-                                    <button
-                                      type="button"
-                                      onClick={async () => {
-                                        if (isMuted) {
-                                          await removeFromLocalBlacklist(edge.target);
-                                        } else {
-                                          await addToLocalBlacklist(edge.target, 'pubkey');
-                                        }
-                                        await mesh.syncMuteList(identity);
-                                      }}
-                                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition ${
-                                        isMuted
-                                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
-                                          : 'border-zinc-700 text-zinc-300 hover:border-rose-500/40 hover:text-rose-300'
-                                      }`}
-                                    >
-                                      <Ban className="h-3 w-3" />
-                                      {isMuted ? 'Unmute' : 'Mute'}
-                                    </button>
-                                  )}
+                            {identity && (
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                {!isGuide && (
                                   <button
                                     type="button"
-                                    onClick={() => mesh.toggleFollow(edge.target, identity)}
-                                    className="inline-flex items-center gap-1 rounded-full border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-rose-500/40 hover:text-rose-300"
+                                    onClick={async () => {
+                                      if (isMuted) {
+                                        await removeFromLocalBlacklist(edge.target);
+                                      } else {
+                                        await addToLocalBlacklist(edge.target, 'pubkey');
+                                      }
+                                      await mesh.syncMuteList(identity);
+                                    }}
+                                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition ${
+                                      isMuted
+                                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                                        : 'border-zinc-700 text-zinc-300 hover:border-rose-500/40 hover:text-rose-300'
+                                    }`}
                                   >
-                                    <UserMinus className="h-3 w-3" />
-                                    Unfollow
+                                    <Ban className="h-3 w-3" />
+                                    {isMuted ? 'Unmute' : 'Mute'}
                                   </button>
-                                </div>
-                              )}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Chronological Feed */}
-            <section aria-label="Timeline">
-              {posts.length === 0 ? (
-                <div className="p-10 text-center text-sm text-zinc-500">
-                  {tab === 'following'
-                    ? 'No posts from followed accounts yet. Follow someone via their npub or invite link.'
-                    : 'Your Web of Trust feed is empty. Follow a friend via their invite link or npub to start syncing.'}
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => mesh.toggleFollow(edge.target, identity)}
+                                  className="inline-flex items-center gap-1 rounded-full border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-rose-500/40 hover:text-rose-300"
+                                >
+                                  <UserMinus className="h-3 w-3" />
+                                  Unfollow
+                                </button>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
                 </div>
-              ) : (
-                <ul className="divide-y divide-zinc-800/70">
-                  {posts.map((post) => (
-                    <PostCard
-                      key={post.id}
-                      post={post}
-                      identity={identity}
-                      profile={profilesMap.get(post.pubkey)}
-                      isFollowing={followedSet.has(post.pubkey)}
-                      profilesMap={profilesMap}
-                    />
-                  ))}
-                </ul>
-              )}
-            </section>
+              </div>
+            ) : (
+              /* Chronological Feed */
+              <section aria-label="Timeline">
+                {posts.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-zinc-500">
+                    {tab === 'following'
+                      ? 'No posts from followed accounts yet. Switch to Friends to add someone.'
+                      : 'Your Web of Trust feed is empty. Follow a friend via their invite link or npub to start syncing.'}
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-zinc-800/70">
+                    {posts.map((post) => (
+                      <PostCard
+                        key={post.id}
+                        post={post}
+                        identity={identity}
+                        profile={profilesMap.get(post.pubkey)}
+                        isFollowing={followedSet.has(post.pubkey)}
+                        profilesMap={profilesMap}
+                      />
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
           </>
         )}
 
@@ -983,7 +1012,7 @@ export default function App() {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
               >
                 {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                {copied ? 'Copied Invite Link!' : 'Copy Invite Link (?follow=…)'}
+                {copied ? 'Copied Invite Link!' : 'Copy Invite Link'}
               </button>
             </div>
 
