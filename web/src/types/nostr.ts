@@ -72,6 +72,7 @@ export interface AppSettings {
   customIceServers: string;
   useCustomIceServers: boolean;
   welcomeBotSeeded?: boolean;
+  ipNoticeDismissed?: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -90,6 +91,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customIceServers: '',
   useCustomIceServers: false,
   welcomeBotSeeded: false,
+  ipNoticeDismissed: false,
 };
 
 /**

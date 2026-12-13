@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { Ban, Shield, Sliders, Trash2, Users } from 'lucide-react';
+import { Ban, Network, Shield, Sliders, Trash2, Users } from 'lucide-react';
 import { db, updateSettings } from '../lib/db';
+import { decodePubkeyInput } from '../lib/handles';
 import type { ActiveIdentity } from '../lib/keystore';
 import { mesh } from '../lib/mesh';
 import {
@@ -22,9 +23,19 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
   const [wordInput, setWordInput] = useState('');
   const [modPubkey, setModPubkey] = useState('');
   const [modName, setModName] = useState('');
+  const [modError, setModError] = useState<string | null>(null);
   const [wsUrl, setWsUrl] = useState(settings.wsRelayFallbackUrl);
+  const [wsSavedMsg, setWsSavedMsg] = useState<string | null>(null);
   const [iceInput, setIceInput] = useState(settings.customIceServers ?? '');
   const [iceSavedMsg, setIceSavedMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setWsUrl(settings.wsRelayFallbackUrl ?? '');
+  }, [settings.wsRelayFallbackUrl]);
+
+  useEffect(() => {
+    setIceInput(settings.customIceServers ?? '');
+  }, [settings.customIceServers]);
 
   const blacklist = useLiveQuery(() => db.blacklist.toArray(), [], []);
   const modPacks = useLiveQuery(() => db.mod_packs.toArray(), [], []);
@@ -39,8 +50,13 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
 
   async function handleAddModPack(e: React.FormEvent) {
     e.preventDefault();
-    if (modPubkey.trim().length < 16) return;
-    await subscribeModPack(modPubkey, modName);
+    setModError(null);
+    const decoded = decodePubkeyInput(modPubkey);
+    if (!decoded) {
+      setModError('Enter a valid npub1… or 64-char hex pubkey.');
+      return;
+    }
+    await subscribeModPack(decoded, modName);
     setModPubkey('');
     setModName('');
   }
@@ -91,90 +107,6 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
               className="h-4 w-4 accent-sky-500"
             />
           </label>
-
-          <div className="border-t border-zinc-800 pt-3">
-            <label className="flex items-center justify-between gap-3">
-              <span className="text-zinc-300">Use self-hosted WebSocket signaling fallback</span>
-              <input
-                type="checkbox"
-                checked={settings.useWsRelayFallback}
-                onChange={(e) => updateSettings({ useWsRelayFallback: e.target.checked })}
-                className="h-4 w-4 accent-sky-500"
-              />
-            </label>
-            <div className="mt-2 flex gap-2">
-              <input
-                type="text"
-                value={wsUrl}
-                onChange={(e) => setWsUrl(e.target.value)}
-                placeholder="wss://relay.yourdomain.example"
-                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => updateSettings({ wsRelayFallbackUrl: wsUrl })}
-                className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
-              >
-                Save URL
-              </button>
-            </div>
-          </div>
-
-          <div className="border-t border-zinc-800 pt-3">
-            <label className="flex items-center justify-between gap-3">
-              <span className="text-zinc-300">Use custom STUN / TURN (ICE) servers</span>
-              <input
-                type="checkbox"
-                checked={Boolean(settings.useCustomIceServers)}
-                onChange={(e) => {
-                  void updateSettings({ useCustomIceServers: e.target.checked });
-                  setIceSavedMsg('Reload tab to apply ICE server changes.');
-                }}
-                className="h-4 w-4 accent-sky-500"
-              />
-            </label>
-            <p className="mt-1 text-[11px] text-zinc-500">
-              Default uses {DEFAULT_ICE_SERVERS.length} global/APAC STUN servers (Cloudflare,
-              MiWiFi, QQ, Nextcloud, Google). Add one entry per line (optionally{' '}
-              <span className="font-mono">turns:host:443 | user | pass</span> for CGNAT/TCP fallback).
-            </p>
-            <textarea
-              rows={3}
-              value={iceInput}
-              onChange={(e) => setIceInput(e.target.value)}
-              placeholder={'stun:stun.cloudflare.com:3478\nturns:turn.yourdomain.example:443 | user | pass'}
-              className="mt-2 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200 focus:border-sky-500 focus:outline-none"
-            />
-            <div className="mt-2 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const parsed = parseIceServersInput(iceInput);
-                  void updateSettings({ customIceServers: iceInput });
-                  setIceSavedMsg(
-                    iceInput.trim()
-                      ? `Saved ${parsed.length} ICE server(s). Reload tab to apply.`
-                      : 'Cleared custom list (using default STUN servers).'
-                  );
-                }}
-                className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
-              >
-                Save ICE Servers
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setIceInput('');
-                  void updateSettings({ customIceServers: '', useCustomIceServers: false });
-                  setIceSavedMsg('Reset to default multi-region STUN servers.');
-                }}
-                className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
-              >
-                Reset Defaults
-              </button>
-              {iceSavedMsg && <span className="text-[11px] text-sky-400">{iceSavedMsg}</span>}
-            </div>
-          </div>
         </div>
       </section>
 
@@ -250,7 +182,7 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
             type="text"
             value={modPubkey}
             onChange={(e) => setModPubkey(e.target.value)}
-            placeholder="Moderator hex pubkey…"
+            placeholder="Moderator npub1… or hex pubkey…"
             className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
           />
           <button
@@ -260,6 +192,7 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
             Subscribe
           </button>
         </form>
+        {modError && <p className="mt-1.5 text-xs text-rose-400">{modError}</p>}
 
         {modPacks.length > 0 && (
           <ul className="mt-3 divide-y divide-zinc-800/70">
@@ -284,6 +217,104 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
           </ul>
         )}
       </section>
+
+      {/* Collapsible Advanced / Network Settings */}
+      <details className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+        <summary className="flex cursor-pointer items-center gap-2 font-semibold text-zinc-100 select-none">
+          <Network className="h-4 w-4 text-sky-400" />
+          Advanced / Network (Signaling &amp; STUN / TURN)
+        </summary>
+
+        <div className="mt-3 space-y-4 text-xs">
+          <div>
+            <label className="flex items-center justify-between gap-3">
+              <span className="text-zinc-300">Use self-hosted WebSocket signaling fallback</span>
+              <input
+                type="checkbox"
+                checked={settings.useWsRelayFallback}
+                onChange={(e) => updateSettings({ useWsRelayFallback: e.target.checked })}
+                className="h-4 w-4 accent-sky-500"
+              />
+            </label>
+            <div className="mt-2 flex items-center gap-2">
+              <input
+                type="text"
+                value={wsUrl}
+                onChange={(e) => setWsUrl(e.target.value)}
+                placeholder="wss://relay.yourdomain.example"
+                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  void updateSettings({ wsRelayFallbackUrl: wsUrl });
+                  setWsSavedMsg('Saved! Reload tab to apply.');
+                }}
+                className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
+              >
+                Save URL
+              </button>
+            </div>
+            {wsSavedMsg && <p className="mt-1 text-[11px] text-sky-400">{wsSavedMsg}</p>}
+          </div>
+
+          <div className="border-t border-zinc-800 pt-3">
+            <label className="flex items-center justify-between gap-3">
+              <span className="text-zinc-300">Use custom STUN / TURN (ICE) servers</span>
+              <input
+                type="checkbox"
+                checked={Boolean(settings.useCustomIceServers)}
+                onChange={(e) => {
+                  void updateSettings({ useCustomIceServers: e.target.checked });
+                  setIceSavedMsg('Reload tab to apply ICE server changes.');
+                }}
+                className="h-4 w-4 accent-sky-500"
+              />
+            </label>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              Default uses {DEFAULT_ICE_SERVERS.length} global/APAC STUN servers (Cloudflare,
+              MiWiFi, QQ, Nextcloud, Google). Add one entry per line (optionally{' '}
+              <span className="font-mono">turns:host:443 | user | pass</span> for CGNAT/TCP fallback).
+            </p>
+            <textarea
+              rows={3}
+              value={iceInput}
+              onChange={(e) => setIceInput(e.target.value)}
+              placeholder={'stun:stun.cloudflare.com:3478\nturns:turn.yourdomain.example:443 | user | pass'}
+              className="mt-2 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200 focus:border-sky-500 focus:outline-none"
+            />
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const parsed = parseIceServersInput(iceInput);
+                  void updateSettings({ customIceServers: iceInput });
+                  setIceSavedMsg(
+                    iceInput.trim()
+                      ? `Saved ${parsed.length} ICE server(s). Reload tab to apply.`
+                      : 'Cleared custom list (using default STUN servers).'
+                  );
+                }}
+                className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
+              >
+                Save ICE Servers
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIceInput('');
+                  void updateSettings({ customIceServers: '', useCustomIceServers: false });
+                  setIceSavedMsg('Reset to default multi-region STUN servers.');
+                }}
+                className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+              >
+                Reset Defaults
+              </button>
+              {iceSavedMsg && <span className="text-[11px] text-sky-400">{iceSavedMsg}</span>}
+            </div>
+          </div>
+        </div>
+      </details>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { nip19 } from 'nostr-tools';
 import {
+  AlertTriangle,
   Bot,
   Check,
   Copy,
@@ -13,13 +13,14 @@ import {
   ShieldCheck,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { AboutFaqTab } from './components/AboutFaqTab';
 import { BotsTab } from './components/BotsTab';
 import { ModerationTab } from './components/ModerationTab';
 import { PostCard } from './components/PostCard';
-import { db, getSettings } from './lib/db';
-import { formatHandle, shortKey } from './lib/handles';
+import { db, getSettings, updateSettings } from './lib/db';
+import { decodePubkeyInput, formatHandle, shortKey } from './lib/handles';
 import { assessPubkey } from './lib/heuristics';
 import {
   exportLocalNsec,
@@ -35,22 +36,6 @@ import { DEFAULT_SETTINGS, type MeshStatus, type ProfileMetadata } from './types
 
 type TabKey = 'home' | 'following' | 'bots' | 'moderation' | 'about';
 
-function decodePubkeyInput(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (/^[0-9a-f]{64}$/i.test(trimmed)) return trimmed.toLowerCase();
-  if (trimmed.startsWith('npub1')) {
-    try {
-      const decoded = nip19.decode(trimmed);
-      if (decoded.type === 'npub' && typeof decoded.data === 'string') {
-        return decoded.data;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
 export default function App() {
   const [tab, setTab] = useState<TabKey>('home');
   const [identity, setIdentity] = useState<ActiveIdentity | null>(null);
@@ -65,14 +50,20 @@ export default function App() {
   // Modals & Inputs
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [exportedNsec, setExportedNsec] = useState<string | null>(null);
+  const [nsecCopied, setNsecCopied] = useState(false);
   const [importNsecInput, setImportNsecInput] = useState('');
   const [importNsecError, setImportNsecError] = useState<string | null>(null);
   const [importNsecDone, setImportNsecDone] = useState(false);
+  const [copiedNpub, setCopiedNpub] = useState(false);
   const [copied, setCopied] = useState(false);
   const [followInput, setFollowInput] = useState('');
+  const [followError, setFollowError] = useState<string | null>(null);
   const [profileName, setProfileName] = useState('');
   const [profileAbout, setProfileAbout] = useState('');
   const [profileSaved, setProfileSaved] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [nip07Error, setNip07Error] = useState<string | null>(null);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
 
   const settings = useLiveQuery(() => getSettings(), [], DEFAULT_SETTINGS);
   const allProfiles = useLiveQuery(() => db.profiles.toArray(), [], []);
@@ -183,6 +174,18 @@ export default function App() {
     }
   }, [showKeyModal, identity, profilesMap]);
 
+  useEffect(() => {
+    if (!showKeyModal) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setShowKeyModal(false);
+        setExportedNsec(null);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showKeyModal]);
+
   // Auto-hide revealed nsec after 20s and immediately on tab switch / window blur
   useEffect(() => {
     if (!exportedNsec) return;
@@ -222,9 +225,10 @@ export default function App() {
   async function handleFollowByKey(e: React.FormEvent) {
     e.preventDefault();
     if (!identity) return;
+    setFollowError(null);
     const target = decodePubkeyInput(followInput);
     if (!target) {
-      alert('Enter a valid npub or 64-char hex pubkey');
+      setFollowError('Enter a valid npub1… or 64-char hex pubkey.');
       return;
     }
     await mesh.followPubkey(target, identity);
@@ -240,29 +244,46 @@ export default function App() {
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
     if (!identity) return;
+    setProfileError(null);
     try {
       await mesh.publishProfile(profileName, profileAbout, identity);
       setProfileSaved(true);
       setTimeout(() => setProfileSaved(false), 1800);
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Invalid profile fields');
+      setProfileError(err instanceof Error ? err.message : 'Invalid profile fields');
     }
   }
 
   async function handleConnectNip07() {
+    setNip07Error(null);
     try {
       const next = await loadOrCreateIdentity(true);
       setIdentity(next);
       mesh.setMyPubkey(next.pubkey);
       setExportedNsec(null);
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'NIP-07 extension unavailable');
+      setNip07Error(err instanceof Error ? err.message : 'NIP-07 extension unavailable');
     }
   }
 
   async function handleRevealNsec() {
     const nsec = await exportLocalNsec();
     setExportedNsec(nsec);
+    setNsecCopied(false);
+  }
+
+  async function handleCopyNsec() {
+    if (!exportedNsec) return;
+    await navigator.clipboard.writeText(exportedNsec);
+    setNsecCopied(true);
+    setTimeout(() => setNsecCopied(false), 1500);
+  }
+
+  async function handleCopyNpub() {
+    if (!identity) return;
+    await navigator.clipboard.writeText(identity.npub);
+    setCopiedNpub(true);
+    setTimeout(() => setCopiedNpub(false), 1500);
   }
 
   async function handleImportNsec(e: React.FormEvent) {
@@ -345,6 +366,65 @@ export default function App() {
       </header>
 
       <main className="mx-auto min-h-[calc(100vh-98px)] max-w-2xl border-x border-zinc-800/70">
+        {/* First-Run WebRTC IP Privacy Notice */}
+        {!settings.ipNoticeDismissed && (
+          <div className="flex items-start justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span>
+                <strong>P2P Privacy Note:</strong> Direct WebRTC connections expose your IP address
+                to connected peers. Use a trusted VPN if you want to separate your IP from your
+                account.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => updateSettings({ ipNoticeDismissed: true })}
+              className="shrink-0 text-amber-300/80 hover:text-amber-100"
+              aria-label="Dismiss IP privacy notice"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Guided Day-1 Onboarding Card */}
+        {identity &&
+          !onboardingDismissed &&
+          !profilesMap.get(identity.pubkey)?.name &&
+          (tab === 'home' || tab === 'following') && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/50 px-4 py-2.5 text-xs">
+              <div className="text-zinc-300">
+                <strong className="text-zinc-100">Getting started:</strong> Set a display name,
+                back up your <span className="font-mono">nsec</span> key, and follow friends.
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowKeyModal(true)}
+                  className="rounded-full bg-sky-500/20 px-2.5 py-1 font-medium text-sky-300 hover:bg-sky-500/30"
+                >
+                  Setup Profile &amp; Backup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('following')}
+                  className="rounded-full border border-zinc-700 px-2.5 py-1 text-zinc-300 hover:bg-zinc-800"
+                >
+                  Follow Friends
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOnboardingDismissed(true)}
+                  className="text-zinc-500 hover:text-zinc-300"
+                  aria-label="Dismiss onboarding card"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
         {/* Safe Follow Confirmation Banner */}
         {pendingFollowPubkey && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
@@ -426,25 +506,25 @@ export default function App() {
 
             {/* Quick Follow-by-Key Bar in Following Tab */}
             {tab === 'following' && (
-              <form
-                onSubmit={handleFollowByKey}
-                className="flex gap-2 border-b border-zinc-800/80 bg-zinc-900/30 px-4 py-3"
-              >
-                <input
-                  type="text"
-                  value={followInput}
-                  onChange={(e) => setFollowInput(e.target.value)}
-                  placeholder="Paste npub1… or 64-char hex pubkey to follow"
-                  className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  Follow
-                </button>
-              </form>
+              <div className="border-b border-zinc-800/80 bg-zinc-900/30 px-4 py-3">
+                <form onSubmit={handleFollowByKey} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={followInput}
+                    onChange={(e) => setFollowInput(e.target.value)}
+                    placeholder="Paste npub1… or 64-char hex pubkey to follow"
+                    className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    Follow
+                  </button>
+                </form>
+                {followError && <p className="mt-1.5 text-xs text-rose-400">{followError}</p>}
+              </div>
             )}
 
             {/* Chronological Feed */}
@@ -535,29 +615,63 @@ export default function App() {
               >
                 {profileSaved ? 'Profile Broadcasted!' : 'Save & Broadcast Profile'}
               </button>
+              {profileError && <p className="text-xs text-rose-400">{profileError}</p>}
             </form>
 
-            {/* Shareable Follow Link */}
-            <div className="mt-4">
-              <label className="text-xs text-zinc-400">Public Key (npub) / Shareable Follow Link</label>
-              <div className="mt-1 flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200">
+            {/* Shareable Follow Link & Public ID */}
+            <div className="mt-4 space-y-2">
+              <label className="text-xs text-zinc-400">Public Key (npub)</label>
+              <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200">
                 <span className="truncate">{identity.npub}</span>
                 <button
                   type="button"
-                  onClick={handleCopyFollowLink}
+                  onClick={handleCopyNpub}
                   className="shrink-0 text-zinc-400 hover:text-zinc-100"
-                  title="Copy shareable follow link"
+                  title="Copy npub"
                 >
-                  {copied ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
+                  {copiedNpub ? (
+                    <Check className="h-4 w-4 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-4 w-4" />
+                  )}
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={handleCopyFollowLink}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+              >
+                {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? 'Copied Invite Link!' : 'Copy Invite Link (?follow=…)'}
+              </button>
             </div>
 
             {identity.mode === 'local-webcrypto' && (
               <div className="mt-4 space-y-3 border-t border-zinc-800 pt-4">
                 {exportedNsec ? (
                   <div>
-                    <label className="text-xs text-amber-400">Secret Key (nsec — keep private!)</label>
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs text-amber-400">
+                        Secret Key (nsec — keep private!)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleCopyNsec}
+                        className="inline-flex items-center gap-1 text-xs text-amber-300 hover:text-amber-100"
+                      >
+                        {nsecCopied ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            Copy nsec
+                          </>
+                        )}
+                      </button>
+                    </div>
                     <div className="mt-1 break-all rounded-lg border border-amber-500/30 bg-zinc-950 p-2.5 font-mono text-xs text-amber-200">
                       {exportedNsec}
                     </div>
@@ -604,13 +718,16 @@ export default function App() {
             )}
 
             {typeof window !== 'undefined' && window.nostr && identity.mode !== 'nip07' && (
-              <button
-                type="button"
-                onClick={handleConnectNip07}
-                className="mt-3 w-full rounded-lg bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
-              >
-                Switch to NIP-07 Extension (window.nostr)
-              </button>
+              <div className="mt-3">
+                <button
+                  type="button"
+                  onClick={handleConnectNip07}
+                  className="w-full rounded-lg bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
+                >
+                  Switch to NIP-07 Extension (window.nostr)
+                </button>
+                {nip07Error && <p className="mt-1 text-xs text-rose-400">{nip07Error}</p>}
+              </div>
             )}
 
             <button

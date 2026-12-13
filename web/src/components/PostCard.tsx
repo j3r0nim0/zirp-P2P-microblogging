@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
@@ -50,6 +50,26 @@ export function PostCard({
   const [reposted, setReposted] = useState(false);
   const [trust, setTrust] = useState<TrustAssessment | null>(null);
   const [expandedSuspect, setExpandedSuspect] = useState(false);
+  const [flaggedHidden, setFlaggedHidden] = useState(false);
+  const reportMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showReportMenu) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setShowReportMenu(false);
+    }
+    function onMouseDown(e: MouseEvent) {
+      if (reportMenuRef.current && !reportMenuRef.current.contains(e.target as Node)) {
+        setShowReportMenu(false);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onMouseDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onMouseDown);
+    };
+  }, [showReportMenu]);
 
   const replies = useLiveQuery(
     () =>
@@ -123,7 +143,18 @@ export function PostCard({
   async function handleReport(category: ReportCategory) {
     if (!identity || isMe) return;
     await mesh.publishReport(post.pubkey, category, identity, post.id);
+    await addToLocalBlacklist(post.pubkey, 'pubkey');
+    await mesh.syncMuteList(identity);
     setShowReportMenu(false);
+    setFlaggedHidden(true);
+  }
+
+  if (flaggedHidden) {
+    return (
+      <li className="px-4 py-3 text-xs text-zinc-500">
+        Flagged &amp; hidden. Posts from this account are now muted locally.
+      </li>
+    );
   }
 
   const isSuspected = Boolean(trust?.suspectedAutomated && !expandedSuspect);
@@ -229,7 +260,7 @@ export function PostCard({
 
         {!isMe && identity && (
           <>
-            <div className="relative">
+            <div className="relative" ref={reportMenuRef}>
               <button
                 type="button"
                 onClick={() => setShowReportMenu((v) => !v)}
