@@ -144,6 +144,22 @@ export function AboutFaqTab() {
               data.
             </dd>
           </div>
+          <div>
+            <dt className="font-semibold text-zinc-100">
+              Running a large account (10K+ followers) or community relay?
+            </dt>
+            <dd className="mt-0.5 text-zinc-400">
+              Each browser tab caps direct WebRTC links automatically via Trystero&apos;s{' '}
+              <span className="font-mono text-zinc-300">scale()</span> overlay. For high-follower
+              feeds or offline delivery, turn on <strong>Hybrid Nostr relay sync</strong> under{' '}
+              <strong>Safety &rarr; Advanced / Network</strong>. Creators and communities can also
+              host a standard Nostr relay (such as <span className="font-mono text-zinc-300">strfry</span>{' '}
+              or <span className="font-mono text-zinc-300">nostr-rs-relay</span> over{' '}
+              <span className="font-mono text-zinc-300">wss://</span>) and point the self-hosted
+              WebSocket relay setting to it (see <span className="font-mono text-zinc-300">SCALABILITY.md</span>{' '}
+              in the project repository).
+            </dd>
+          </div>
         </dl>
       </section>
 
