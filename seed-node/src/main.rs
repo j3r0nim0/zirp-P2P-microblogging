@@ -29,6 +29,9 @@ use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
+mod storage;
+use storage::SeedStorage;
+
 const MAX_RAW_INPUT_BYTES: usize = 4096;
 const MAX_POST_CHARS: usize = 500;
 const MAX_POST_UTF8_BYTES: usize = 2000;
@@ -38,14 +41,14 @@ const MAX_POST_BODY_BYTES: usize = 8 * 1024;
 const MAX_POSTS_PER_MIN: usize = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct NostrEvent {
-    id: String,
-    pubkey: String,
-    created_at: u64,
-    kind: u16,
-    tags: Vec<Vec<String>>,
-    content: String,
-    sig: String,
+pub struct NostrEvent {
+    pub id: String,
+    pub pubkey: String,
+    pub created_at: u64,
+    pub kind: u16,
+    pub tags: Vec<Vec<String>>,
+    pub content: String,
+    pub sig: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +120,7 @@ struct SeedState {
     api_token: String,
     cache: RwLock<VecDeque<NostrEvent>>,
     follows: RwLock<Vec<(String, Option<String>)>>,
+    storage: SeedStorage,
     tx: broadcast::Sender<NostrEvent>,
     ws_semaphore: Arc<Semaphore>,
     post_timestamps: Mutex<VecDeque<Instant>>,
@@ -714,6 +718,10 @@ async fn check_post_rate_limit(state: &SeedState) -> Result<(), (StatusCode, &'s
 }
 
 async fn cache_and_broadcast(state: &SeedState, event: NostrEvent) -> Json<BotPostResponse> {
+    if let Err(err) = state.storage.save_event(&event) {
+        warn!("Failed to persist event {}: {err}", event.id);
+    }
+
     let cached_events = {
         let mut cache = state.cache.write().await;
         if cache.len() >= MAX_CACHED_EVENTS {
@@ -784,6 +792,10 @@ async fn update_follows(
         }
         guard.clone()
     };
+
+    if let Err(err) = state.storage.save_follows(&snapshot) {
+        warn!("Failed to persist follow list: {err}");
+    }
 
     let event = sign_follow_list_event(&state, &snapshot)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -919,14 +931,33 @@ async fn main() {
         std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
     let addr: SocketAddr = listen_addr.parse().expect("Invalid LISTEN_ADDR socket address");
 
+    let db_file = std::env::var("SEED_DB_FILE").unwrap_or_else(|_| "seed-node.db".to_string());
+    let storage = SeedStorage::open(&db_file).expect("Failed to open seed SQLite database");
+    let persisted_events = storage
+        .load_events(MAX_CACHED_EVENTS)
+        .unwrap_or_else(|err| {
+            warn!("Failed to load persisted events from {db_file}: {err}");
+            Vec::new()
+        });
+    let persisted_follows = storage.load_follows().unwrap_or_else(|err| {
+        warn!("Failed to load persisted follows from {db_file}: {err}");
+        Vec::new()
+    });
+    let loaded_events_count = persisted_events.len();
+    let loaded_follows_count = persisted_follows.len();
+
+    let mut initial_cache = VecDeque::with_capacity(1024.max(loaded_events_count));
+    initial_cache.extend(persisted_events);
+
     let (tx, _) = broadcast::channel(256);
     let state = Arc::new(SeedState {
         signing_key,
         pubkey_hex: pubkey_hex.clone(),
         npub: npub.clone(),
         api_token: api_token.clone(),
-        cache: RwLock::new(VecDeque::with_capacity(1024)),
-        follows: RwLock::new(Vec::new()),
+        cache: RwLock::new(initial_cache),
+        follows: RwLock::new(persisted_follows),
+        storage,
         tx,
         ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
         post_timestamps: Mutex::new(VecDeque::with_capacity(MAX_POSTS_PER_MIN)),
@@ -936,6 +967,9 @@ async fn main() {
     if let Ok(profile_ev) = build_bot_profile_event(&state) {
         {
             let mut cache = state.cache.write().await;
+            if cache.len() >= MAX_CACHED_EVENTS {
+                cache.pop_front();
+            }
             cache.push_back(profile_ev.clone());
         }
         let relays_raw = std::env::var("SEED_RELAYS").unwrap_or_default();
@@ -983,6 +1017,7 @@ async fn main() {
     info!("Bot Pubkey (secp256k1): {pubkey_hex}");
     info!("Bot npub: {npub}");
     info!("Key source: {key_source}");
+    info!("SQLite DB: {db_file} (loaded {loaded_events_count} events, {loaded_follows_count} follows)");
     info!("Local API Bearer Token SHA-256 prefix: {}", &token_fingerprint[..8]);
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
@@ -1007,6 +1042,7 @@ mod tests {
             api_token: "test-token-123".to_string(),
             cache: RwLock::new(VecDeque::new()),
             follows: RwLock::new(Vec::new()),
+            storage: SeedStorage::open_in_memory().expect("in-memory test storage"),
             tx,
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
             post_timestamps: Mutex::new(VecDeque::new()),

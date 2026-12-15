@@ -25,6 +25,8 @@ coverage/
 # Rust / Seed Node (seed-node/)
 seed-node/target/
 **/*.rs.bk
+*.db
+*.sqlite*
 
 # Logs & Temp
 *.log

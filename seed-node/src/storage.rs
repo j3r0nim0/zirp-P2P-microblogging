@@ -1,0 +1,323 @@
+use crate::NostrEvent;
+use rusqlite::{params, Connection};
+use std::{path::Path, sync::Mutex};
+
+/// Thread-safe SQLite persistence layer for `seed-node` cached events and follow lists.
+pub struct SeedStorage {
+    conn: Mutex<Connection>,
+}
+
+impl SeedStorage {
+    /// Opens (or creates) a SQLite database at `path` and initializes the schema.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("Failed to create database directory {}: {e}", parent.display())
+            })?;
+        }
+
+        let conn = Connection::open(path)
+            .map_err(|e| format!("Failed to open SQLite database {}: {e}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| format!("Failed to enable WAL mode: {e}"))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|e| format!("Failed to set synchronous mode: {e}"))?;
+
+        Self::from_connection(conn)
+    }
+
+    /// Opens an ephemeral in-memory SQLite database (used in unit tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("Failed to open in-memory SQLite database: {e}"))?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, String> {
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(|e| format!("Failed to set SQLite busy_timeout: {e}"))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                pubkey TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                kind INTEGER NOT NULL,
+                tags_json TEXT NOT NULL,
+                content TEXT NOT NULL,
+                sig TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS follows (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                pubkey TEXT NOT NULL UNIQUE,
+                marker TEXT
+            );",
+        )
+        .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Loads up to `limit` most recent events, preserving their original insertion order.
+    pub fn load_events(&self, limit: usize) -> Result<Vec<NostrEvent>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite connection mutex poisoned".to_string())?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, pubkey, created_at, kind, tags_json, content, sig
+                 FROM (
+                     SELECT seq, id, pubkey, created_at, kind, tags_json, content, sig
+                     FROM events
+                     ORDER BY seq DESC
+                     LIMIT ?1
+                 )
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| format!("Failed to prepare load_events query: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![limit_i64], |row| {
+                let id: String = row.get(0)?;
+                let pubkey: String = row.get(1)?;
+                let created_at_raw: i64 = row.get(2)?;
+                let kind_raw: i64 = row.get(3)?;
+                let tags_json: String = row.get(4)?;
+                let content: String = row.get(5)?;
+                let sig: String = row.get(6)?;
+                Ok((id, pubkey, created_at_raw, kind_raw, tags_json, content, sig))
+            })
+            .map_err(|e| format!("Failed to execute load_events query: {e}"))?;
+
+        let mut events = Vec::new();
+        for row in rows {
+            let (id, pubkey, created_at_raw, kind_raw, tags_json, content, sig) =
+                row.map_err(|e| format!("Failed to read event row: {e}"))?;
+            let created_at = u64::try_from(created_at_raw)
+                .map_err(|_| format!("Invalid created_at value in DB: {created_at_raw}"))?;
+            let kind = u16::try_from(kind_raw)
+                .map_err(|_| format!("Invalid kind value in DB: {kind_raw}"))?;
+            let tags: Vec<Vec<String>> = serde_json::from_str(&tags_json)
+                .map_err(|e| format!("Failed to deserialize event tags JSON: {e}"))?;
+            events.push(NostrEvent {
+                id,
+                pubkey,
+                created_at,
+                kind,
+                tags,
+                content,
+                sig,
+            });
+        }
+        Ok(events)
+    }
+
+    /// Persists a single Nostr event. Duplicate event IDs are ignored while preserving order.
+    pub fn save_event(&self, ev: &NostrEvent) -> Result<(), String> {
+        let created_at = i64::try_from(ev.created_at)
+            .map_err(|_| format!("Event created_at overflows i64: {}", ev.created_at))?;
+        let kind = i64::from(ev.kind);
+        let tags_json = serde_json::to_string(&ev.tags)
+            .map_err(|e| format!("Failed to serialize event tags: {e}"))?;
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite connection mutex poisoned".to_string())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags_json, content, sig)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![ev.id, ev.pubkey, created_at, kind, tags_json, ev.content, ev.sig],
+        )
+        .map_err(|e| format!("Failed to save event {}: {e}", ev.id))?;
+        Ok(())
+    }
+
+    /// Loads the persisted follow list as `(pubkey, marker)` pairs in insertion order.
+    pub fn load_follows(&self) -> Result<Vec<(String, Option<String>)>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite connection mutex poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT pubkey, marker FROM follows ORDER BY seq ASC")
+            .map_err(|e| format!("Failed to prepare load_follows query: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let pubkey: String = row.get(0)?;
+                let marker: Option<String> = row.get(1)?;
+                Ok((pubkey, marker))
+            })
+            .map_err(|e| format!("Failed to execute load_follows query: {e}"))?;
+
+        let mut follows = Vec::new();
+        for row in rows {
+            follows.push(row.map_err(|e| format!("Failed to read follow row: {e}"))?);
+        }
+        Ok(follows)
+    }
+
+    /// Replaces the persisted follow list atomically inside a SQLite transaction.
+    pub fn save_follows(&self, follows: &[(String, Option<String>)]) -> Result<(), String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite connection mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to begin SQLite transaction: {e}"))?;
+
+        tx.execute("DELETE FROM follows", [])
+            .map_err(|e| format!("Failed to clear follows table: {e}"))?;
+
+        {
+            let mut stmt = tx
+                .prepare("INSERT OR REPLACE INTO follows (pubkey, marker) VALUES (?1, ?2)")
+                .map_err(|e| format!("Failed to prepare follow insert: {e}"))?;
+            for (pubkey, marker) in follows {
+                stmt.execute(params![pubkey, marker])
+                    .map_err(|e| format!("Failed to insert follow {pubkey}: {e}"))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Failed to commit follows transaction: {e}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::RngCore;
+    use std::path::PathBuf;
+
+    fn make_event(suffix: &str, created_at: u64, kind: u16, content: &str) -> NostrEvent {
+        let fill = format!("{suffix:0>64}");
+        NostrEvent {
+            id: fill[..64].to_string(),
+            pubkey: "aa".repeat(32),
+            created_at,
+            kind,
+            tags: vec![
+                vec!["bot".to_string(), "true".to_string()],
+                vec!["t".to_string(), format!("tag-{suffix}")],
+            ],
+            content: content.to_string(),
+            sig: "bb".repeat(64),
+        }
+    }
+
+    fn temp_db_path() -> PathBuf {
+        let mut nonce = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        std::env::temp_dir().join(format!("tweeter-seed-dbtest-{}.db", hex::encode(nonce)))
+    }
+
+    fn cleanup_db_files(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let shm = PathBuf::from(format!("{}-shm", path.display()));
+        let _ = std::fs::remove_file(wal);
+        let _ = std::fs::remove_file(shm);
+    }
+
+    #[test]
+    fn round_trip_events_and_follows_across_reopen() {
+        let db_path = temp_db_path();
+        cleanup_db_files(&db_path);
+
+        let ev1 = make_event("1", 1_700_000_001, 0, "{\"name\":\"SeedBot\"}");
+        let ev2 = make_event("2", 1_700_000_002, 1, "First persisted note");
+        let ev3 = make_event("3", 1_700_000_003, 1, "Second persisted note");
+        let follows_v1 = vec![
+            ("11".repeat(32), Some("operator-of".to_string())),
+            ("22".repeat(32), None),
+        ];
+
+        {
+            let storage = SeedStorage::open(&db_path).expect("open temp sqlite db");
+            storage.save_event(&ev1).unwrap();
+            storage.save_event(&ev2).unwrap();
+            storage.save_event(&ev3).unwrap();
+            storage.save_follows(&follows_v1).unwrap();
+        }
+
+        {
+            let reopened = SeedStorage::open(&db_path).expect("reopen temp sqlite db");
+
+            let all_events = reopened.load_events(100).unwrap();
+            assert_eq!(all_events.len(), 3);
+            assert_eq!(all_events[0].id, ev1.id);
+            assert_eq!(all_events[0].kind, 0);
+            assert_eq!(all_events[0].content, ev1.content);
+            assert_eq!(all_events[1].id, ev2.id);
+            assert_eq!(all_events[1].tags, ev2.tags);
+            assert_eq!(all_events[2].id, ev3.id);
+            assert_eq!(all_events[2].created_at, ev3.created_at);
+
+            let capped = reopened.load_events(2).unwrap();
+            assert_eq!(capped.len(), 2);
+            assert_eq!(capped[0].id, ev2.id);
+            assert_eq!(capped[1].id, ev3.id);
+
+            let loaded_follows = reopened.load_follows().unwrap();
+            assert_eq!(loaded_follows, follows_v1);
+
+            let follows_v2 = vec![
+                ("22".repeat(32), None),
+                ("33".repeat(32), Some("operator-of".to_string())),
+            ];
+            reopened.save_follows(&follows_v2).unwrap();
+        }
+
+        {
+            let reopened_again = SeedStorage::open(&db_path).expect("reopen after follow update");
+            let loaded_follows = reopened_again.load_follows().unwrap();
+            assert_eq!(
+                loaded_follows,
+                vec![
+                    ("22".repeat(32), None),
+                    ("33".repeat(32), Some("operator-of".to_string())),
+                ]
+            );
+        }
+
+        cleanup_db_files(&db_path);
+    }
+
+    #[test]
+    fn in_memory_storage_deduplicates_events_and_handles_limits() {
+        let storage = SeedStorage::open_in_memory().unwrap();
+        let ev1 = make_event("a", 1_700_000_010, 1, "Hello");
+        let ev2 = make_event("b", 1_700_000_011, 1, "World");
+
+        storage.save_event(&ev1).unwrap();
+        storage.save_event(&ev1).unwrap();
+        storage.save_event(&ev2).unwrap();
+
+        assert!(storage.load_events(0).unwrap().is_empty());
+        let loaded = storage.load_events(10).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, ev1.id);
+        assert_eq!(loaded[1].id, ev2.id);
+
+        storage
+            .save_follows(&[("44".repeat(32), Some("operator-of".to_string()))])
+            .unwrap();
+        assert_eq!(storage.load_follows().unwrap().len(), 1);
+        storage.save_follows(&[]).unwrap();
+        assert!(storage.load_follows().unwrap().is_empty());
+    }
+}
