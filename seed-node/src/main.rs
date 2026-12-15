@@ -16,7 +16,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
     net::SocketAddr,
@@ -25,7 +25,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
-use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
+use tokio_tungstenite::tungstenite::{
+    protocol::WebSocketConfig, Message as TungsteniteMessage,
+};
 use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
@@ -120,8 +122,9 @@ pub(crate) struct SeedState {
     pub(crate) npub: String,
     pub(crate) api_token: String,
     pub(crate) cache: RwLock<VecDeque<NostrEvent>>,
+    pub(crate) cache_ids: RwLock<HashSet<String>>,
     pub(crate) follows: RwLock<Vec<(String, Option<String>)>>,
-    pub(crate) storage: SeedStorage,
+    pub(crate) storage: Arc<SeedStorage>,
     pub(crate) tx: broadcast::Sender<NostrEvent>,
     pub(crate) ws_semaphore: Arc<Semaphore>,
     pub(crate) post_timestamps: Mutex<VecDeque<Instant>>,
@@ -402,6 +405,7 @@ fn sign_bot_event_with_tags(
     sign_nostr_event(state, 1, tags, content)
 }
 
+#[cfg(test)]
 fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'static str> {
     sign_bot_event_with_tags(state, content, None, None, None)
 }
@@ -556,8 +560,13 @@ async fn relay_publisher_loop(
     profile_event: NostrEvent,
     mut rx: broadcast::Receiver<NostrEvent>,
 ) {
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(16_384))
+        .max_frame_size(Some(16_384));
     loop {
-        match tokio_tungstenite::connect_async(&relay_url).await {
+        match tokio_tungstenite::connect_async_with_config(&relay_url, Some(ws_config), false)
+            .await
+        {
             Ok((ws, _)) => {
                 info!("Connected to Nostr relay {relay_url}");
                 let (mut write, mut read) = ws.split();
@@ -719,15 +728,23 @@ async fn check_post_rate_limit(state: &SeedState) -> Result<(), (StatusCode, &'s
 }
 
 pub(crate) async fn cache_and_broadcast(state: &SeedState, event: NostrEvent) -> Json<BotPostResponse> {
-    if let Err(err) = state.storage.save_event(&event) {
-        warn!("Failed to persist event {}: {err}", event.id);
+    let storage = Arc::clone(&state.storage);
+    let ev_for_db = event.clone();
+    match tokio::task::spawn_blocking(move || storage.save_event_capped(&ev_for_db, MAX_CACHED_EVENTS)).await {
+        Ok(Err(err)) => warn!("Failed to persist event {}: {err}", event.id),
+        Err(err) => warn!("SQLite save_event task panicked: {err}"),
+        Ok(Ok(())) => {}
     }
 
     let cached_events = {
         let mut cache = state.cache.write().await;
+        let mut cache_ids = state.cache_ids.write().await;
         if cache.len() >= MAX_CACHED_EVENTS {
-            cache.pop_front();
+            if let Some(evicted) = cache.pop_front() {
+                cache_ids.remove(&evicted.id);
+            }
         }
+        cache_ids.insert(event.id.clone());
         cache.push_back(event.clone());
         cache.len()
     };
@@ -794,8 +811,12 @@ async fn update_follows(
         guard.clone()
     };
 
-    if let Err(err) = state.storage.save_follows(&snapshot) {
-        warn!("Failed to persist follow list: {err}");
+    let storage_follows = Arc::clone(&state.storage);
+    let snapshot_for_db = snapshot.clone();
+    match tokio::task::spawn_blocking(move || storage_follows.save_follows(&snapshot_for_db)).await {
+        Ok(Err(err)) => warn!("Failed to persist follow list: {err}"),
+        Err(err) => warn!("SQLite save_follows task panicked: {err}"),
+        Ok(Ok(())) => {}
     }
 
     let event = sign_follow_list_event(&state, &snapshot)
@@ -933,7 +954,7 @@ async fn main() {
     let addr: SocketAddr = listen_addr.parse().expect("Invalid LISTEN_ADDR socket address");
 
     let db_file = std::env::var("SEED_DB_FILE").unwrap_or_else(|_| "seed-node.db".to_string());
-    let storage = SeedStorage::open(&db_file).expect("Failed to open seed SQLite database");
+    let storage = Arc::new(SeedStorage::open(&db_file).expect("Failed to open seed SQLite database"));
     let persisted_events = storage
         .load_events(MAX_CACHED_EVENTS)
         .unwrap_or_else(|err| {
@@ -948,7 +969,11 @@ async fn main() {
     let loaded_follows_count = persisted_follows.len();
 
     let mut initial_cache = VecDeque::with_capacity(1024.max(loaded_events_count));
-    initial_cache.extend(persisted_events);
+    let mut initial_cache_ids = HashSet::with_capacity(1024.max(loaded_events_count));
+    for ev in persisted_events {
+        initial_cache_ids.insert(ev.id.clone());
+        initial_cache.push_back(ev);
+    }
 
     let (tx, _) = broadcast::channel(256);
     let state = Arc::new(SeedState {
@@ -957,6 +982,7 @@ async fn main() {
         npub: npub.clone(),
         api_token: api_token.clone(),
         cache: RwLock::new(initial_cache),
+        cache_ids: RwLock::new(initial_cache_ids),
         follows: RwLock::new(persisted_follows),
         storage,
         tx,
@@ -968,20 +994,20 @@ async fn main() {
     if let Ok(profile_ev) = build_bot_profile_event(&state) {
         {
             let mut cache = state.cache.write().await;
+            let mut cache_ids = state.cache_ids.write().await;
             if cache.len() >= MAX_CACHED_EVENTS {
-                cache.pop_front();
+                if let Some(evicted) = cache.pop_front() {
+                    cache_ids.remove(&evicted.id);
+                }
             }
+            cache_ids.insert(profile_ev.id.clone());
             cache.push_back(profile_ev.clone());
         }
         let relays_raw = std::env::var("SEED_RELAYS").unwrap_or_default();
         for relay in relays_raw
             .split(',')
             .map(str::trim)
-            .filter(|r| {
-                r.starts_with("wss://")
-                    || r.starts_with("ws://127.0.0.1")
-                    || r.starts_with("ws://localhost")
-            })
+            .filter(|r| p2p::is_valid_peer_url(r))
         {
             let rx = state.tx.subscribe();
             tokio::spawn(relay_publisher_loop(relay.to_string(), profile_ev.clone(), rx));
@@ -993,8 +1019,7 @@ async fn main() {
         let peer_token = std::env::var("SEED_PEER_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| api_token.clone());
+            .filter(|s| !s.is_empty());
         p2p::spawn_peer_gossip_loops(&peers_raw, peer_token, Arc::clone(&state));
     }
 
@@ -1052,8 +1077,9 @@ mod tests {
             npub,
             api_token: "test-token-123".to_string(),
             cache: RwLock::new(VecDeque::new()),
+            cache_ids: RwLock::new(HashSet::new()),
             follows: RwLock::new(Vec::new()),
-            storage: SeedStorage::open_in_memory().expect("in-memory test storage"),
+            storage: Arc::new(SeedStorage::open_in_memory().expect("in-memory test storage")),
             tx,
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
             post_timestamps: Mutex::new(VecDeque::new()),

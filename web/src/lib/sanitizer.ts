@@ -1,3 +1,4 @@
+import { isValidWssUrl } from './relayStream';
 import type { NostrEvent, ReportCategory, SanitizerResult } from '../types/nostr';
 
 export const MAX_RAW_INPUT_BYTES = 4096; // Pre-NFKC ceiling to prevent expansion DoS
@@ -195,8 +196,25 @@ export function validateEventEnvelope(
     return { ok: false, reason: 'kind 10000 must not contain plaintext outer tags' };
   }
 
-  if (event.kind === 10002 && event.content.length > 0) {
-    return { ok: false, reason: 'kind 10002 must have empty content' };
+  if (event.kind === 10002) {
+    if (event.content.length > 0) {
+      return { ok: false, reason: 'kind 10002 must have empty content' };
+    }
+    if (event.tags.length > 12) {
+      return { ok: false, reason: 'kind 10002 exceeds max 12 relay tags' };
+    }
+    for (const tag of event.tags) {
+      if (
+        !Array.isArray(tag) ||
+        tag[0] !== 'r' ||
+        typeof tag[1] !== 'string' ||
+        !isValidWssUrl(tag[1]) ||
+        tag.length > 3 ||
+        (tag.length === 3 && tag[2] !== 'read' && tag[2] !== 'write')
+      ) {
+        return { ok: false, reason: 'kind 10002 contains invalid relay r tag' };
+      }
+    }
   }
 
   if (event.kind === 1984) {

@@ -19,6 +19,13 @@ impl SeedStorage {
 
         let conn = Connection::open(path)
             .map_err(|e| format!("Failed to open SQLite database {}: {e}", path.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| format!("Failed to enable WAL mode: {e}"))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
@@ -122,8 +129,9 @@ impl SeedStorage {
         Ok(events)
     }
 
-    /// Persists a single Nostr event. Duplicate event IDs are ignored while preserving order.
-    pub fn save_event(&self, ev: &NostrEvent) -> Result<(), String> {
+    /// Persists a single Nostr event and caps stored rows to `max_events`.
+    /// Passing `0` skips pruning. Duplicate event IDs are ignored while preserving order.
+    pub fn save_event_capped(&self, ev: &NostrEvent, max_events: usize) -> Result<(), String> {
         let created_at = i64::try_from(ev.created_at)
             .map_err(|_| format!("Event created_at overflows i64: {}", ev.created_at))?;
         let kind = i64::from(ev.kind);
@@ -140,7 +148,24 @@ impl SeedStorage {
             params![ev.id, ev.pubkey, created_at, kind, tags_json, ev.content, ev.sig],
         )
         .map_err(|e| format!("Failed to save event {}: {e}", ev.id))?;
+
+        if max_events > 0 {
+            let offset_i64 = i64::try_from(max_events).unwrap_or(i64::MAX);
+            conn.execute(
+                "DELETE FROM events WHERE seq <= (
+                     SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?1
+                 )",
+                params![offset_i64],
+            )
+            .map_err(|e| format!("Failed to prune old SQLite events: {e}"))?;
+        }
+
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn save_event(&self, ev: &NostrEvent) -> Result<(), String> {
+        self.save_event_capped(ev, 0)
     }
 
     /// Loads the persisted follow list as `(pubkey, marker)` pairs in insertion order.
@@ -319,5 +344,33 @@ mod tests {
         assert_eq!(storage.load_follows().unwrap().len(), 1);
         storage.save_follows(&[]).unwrap();
         assert!(storage.load_follows().unwrap().is_empty());
+    }
+
+    #[test]
+    fn capped_event_storage_prunes_oldest_rows_and_sets_0600_perms() {
+        let db_path = temp_db_path();
+        cleanup_db_files(&db_path);
+
+        let storage = SeedStorage::open(&db_path).expect("open temp sqlite db");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        for idx in 1..=5u64 {
+            let ev = make_event(&idx.to_string(), 1_700_000_000 + idx, 1, &format!("Note {idx}"));
+            storage.save_event_capped(&ev, 3).unwrap();
+        }
+
+        let remaining = storage.load_events(10).unwrap();
+        assert_eq!(remaining.len(), 3);
+        assert_eq!(remaining[0].content, "Note 3");
+        assert_eq!(remaining[1].content, "Note 4");
+        assert_eq!(remaining[2].content, "Note 5");
+
+        cleanup_db_files(&db_path);
     }
 }

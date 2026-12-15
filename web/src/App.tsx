@@ -89,6 +89,15 @@ export default function App() {
   const composeTriggerRef = useRef<HTMLButtonElement>(null);
   const profileTriggerRef = useRef<HTMLButtonElement>(null);
   const qrTriggerRef = useRef<HTMLButtonElement>(null);
+  const clipboardTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clipboardTimerRef.current !== null) {
+        clearTimeout(clipboardTimerRef.current);
+      }
+    };
+  }, []);
 
   const settings = useLiveQuery(() => getSettings(), [], DEFAULT_SETTINGS);
   const allProfiles = useLiveQuery(() => db.profiles.toArray(), [], []);
@@ -353,14 +362,22 @@ export default function App() {
     }
   }
 
+  function scheduleClipboardWipe() {
+    if (clipboardTimerRef.current !== null) {
+      clearTimeout(clipboardTimerRef.current);
+    }
+    clipboardTimerRef.current = window.setTimeout(() => {
+      clipboardTimerRef.current = null;
+      void navigator.clipboard.writeText('').catch(() => {});
+    }, 45_000);
+  }
+
   async function handleCopyNsec() {
     if (!exportedNsec) return;
     if (await safeCopy(exportedNsec)) {
       setNsecCopied(true);
       setTimeout(() => setNsecCopied(false), 1500);
-      setTimeout(() => {
-        void navigator.clipboard.writeText('').catch(() => {});
-      }, 45_000);
+      scheduleClipboardWipe();
     }
   }
 
@@ -369,9 +386,7 @@ export default function App() {
     if (await safeCopy(exportedMnemonic)) {
       setMnemonicCopied(true);
       setTimeout(() => setMnemonicCopied(false), 1500);
-      setTimeout(() => {
-        void navigator.clipboard.writeText('').catch(() => {});
-      }, 45_000);
+      scheduleClipboardWipe();
     }
   }
 
@@ -1179,6 +1194,9 @@ export default function App() {
                         <div className="mt-1 rounded-lg border border-amber-500/30 bg-zinc-950 p-2.5 font-mono text-xs leading-relaxed text-amber-200">
                           {exportedMnemonic}
                         </div>
+                        <p className="mt-1 text-[11px] text-zinc-500">
+                          Project Tweeter-specific recovery phrase (back up <span className="font-mono">nsec</span> separately for third-party Nostr apps).
+                        </p>
                       </div>
                     )}
                   </div>
