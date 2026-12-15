@@ -115,11 +115,11 @@ export async function updateSettings(patch: Partial<AppSettings>): Promise<AppSe
 }
 
 /**
- * Enforce replaceable-event conflict resolution (kind: 0, 3, 10000):
+ * Enforce replaceable-event conflict resolution (kind: 0, 3, 10000, 10002):
  * only overwrite when incoming.created_at > existing.created_at (tie-break: lowest lexical id).
  */
 export async function putEventWithReplaceableRules(ev: StoredEvent): Promise<boolean> {
-  const isReplaceable = ev.kind === 0 || ev.kind === 3 || ev.kind === 10000;
+  const isReplaceable = ev.kind === 0 || ev.kind === 3 || ev.kind === 10000 || ev.kind === 10002;
 
   if (!isReplaceable) {
     const existing = await db.events.get(ev.id);

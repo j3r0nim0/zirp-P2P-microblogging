@@ -1,3 +1,5 @@
+import { chunkAuthors } from './relayStream';
+
 export const DEFAULT_SHARD_COUNT = 16;
 
 export const DEFAULT_NOSTR_RELAYS = [
@@ -72,9 +74,10 @@ export interface RelaySyncFilterParams {
 }
 
 /**
- * Builds Nostr REQ filter objects for relay polling. Always includes bot posts
- * (`#t: ['tweeter-bot']`) and subscribed NIP-32 mod packs, and optionally adds
- * up to 50 followed human authors when Hybrid Nostr Relay Sync is enabled.
+ * Builds Nostr REQ filter objects for relay polling and streaming. Always includes
+ * bot posts (`#t: ['tweeter-bot']`) and subscribed NIP-32 mod packs, and optionally
+ * adds chunked batches of <=50 followed human authors when Hybrid Nostr Relay Sync
+ * is enabled (including NIP-65 `kind: 10002` relay lists).
  */
 export function buildRelaySyncFilters({
   since,
@@ -103,7 +106,7 @@ export function buildRelaySyncFilters({
     const authors: string[] = [];
 
     const addAuthor = (pk?: string) => {
-      if (!pk || excluded.has(pk) || seen.has(pk) || authors.length >= 50) return;
+      if (!pk || excluded.has(pk) || seen.has(pk)) return;
       seen.add(pk);
       authors.push(pk);
     };
@@ -113,10 +116,10 @@ export function buildRelaySyncFilters({
       addAuthor(pk);
     }
 
-    if (authors.length > 0) {
+    for (const authorChunk of chunkAuthors(authors, 50)) {
       filters.push({
-        kinds: [0, 1, 3, 6],
-        authors,
+        kinds: [0, 1, 3, 6, 10002],
+        authors: authorChunk,
         since,
         limit: 150,
       });
