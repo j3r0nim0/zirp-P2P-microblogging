@@ -29,10 +29,11 @@ use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
+mod p2p;
 mod storage;
 use storage::SeedStorage;
 
-const MAX_RAW_INPUT_BYTES: usize = 4096;
+pub(crate) const MAX_RAW_INPUT_BYTES: usize = 4096;
 const MAX_POST_CHARS: usize = 500;
 const MAX_POST_UTF8_BYTES: usize = 2000;
 const MAX_CACHED_EVENTS: usize = 10_000;
@@ -113,18 +114,18 @@ struct BotPostResponse {
     cached_events: usize,
 }
 
-struct SeedState {
-    signing_key: SigningKey,
-    pubkey_hex: String,
-    npub: String,
-    api_token: String,
-    cache: RwLock<VecDeque<NostrEvent>>,
-    follows: RwLock<Vec<(String, Option<String>)>>,
-    storage: SeedStorage,
-    tx: broadcast::Sender<NostrEvent>,
-    ws_semaphore: Arc<Semaphore>,
-    post_timestamps: Mutex<VecDeque<Instant>>,
-    listen_port: u16,
+pub(crate) struct SeedState {
+    pub(crate) signing_key: SigningKey,
+    pub(crate) pubkey_hex: String,
+    pub(crate) npub: String,
+    pub(crate) api_token: String,
+    pub(crate) cache: RwLock<VecDeque<NostrEvent>>,
+    pub(crate) follows: RwLock<Vec<(String, Option<String>)>>,
+    pub(crate) storage: SeedStorage,
+    pub(crate) tx: broadcast::Sender<NostrEvent>,
+    pub(crate) ws_semaphore: Arc<Semaphore>,
+    pub(crate) post_timestamps: Mutex<VecDeque<Instant>>,
+    pub(crate) listen_port: u16,
 }
 
 fn parse_signing_key(raw: &str) -> Result<SigningKey, &'static str> {
@@ -260,7 +261,7 @@ fn require_auth(
     }
 }
 
-fn link_patterns() -> &'static Vec<Regex> {
+pub(crate) fn link_patterns() -> &'static Vec<Regex> {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         vec![
@@ -275,7 +276,7 @@ fn link_patterns() -> &'static Vec<Regex> {
     })
 }
 
-fn has_forbidden_control_chars(s: &str) -> bool {
+pub(crate) fn has_forbidden_control_chars(s: &str) -> bool {
     s.chars().any(|c| {
         matches!(
             c,
@@ -297,7 +298,7 @@ fn has_forbidden_control_chars(s: &str) -> bool {
 }
 
 /// Hardened NFKC text sanitizer aligned 1:1 with `web/src/lib/sanitizer.ts` to eliminate parser differentials.
-fn sanitize_text(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn sanitize_text(raw: &str) -> Result<String, &'static str> {
     if raw.len() > MAX_RAW_INPUT_BYTES {
         return Err("Raw input exceeds 4096 byte limit");
     }
@@ -361,7 +362,7 @@ fn sign_nostr_event(
     })
 }
 
-fn is_hex64(s: &str) -> bool {
+pub(crate) fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
@@ -717,7 +718,7 @@ async fn check_post_rate_limit(state: &SeedState) -> Result<(), (StatusCode, &'s
     Ok(())
 }
 
-async fn cache_and_broadcast(state: &SeedState, event: NostrEvent) -> Json<BotPostResponse> {
+pub(crate) async fn cache_and_broadcast(state: &SeedState, event: NostrEvent) -> Json<BotPostResponse> {
     if let Err(err) = state.storage.save_event(&event) {
         warn!("Failed to persist event {}: {err}", event.id);
     }
@@ -987,6 +988,16 @@ async fn main() {
         }
     }
 
+    let peers_raw = std::env::var("SEED_PEERS").unwrap_or_default();
+    if !peers_raw.trim().is_empty() {
+        let peer_token = std::env::var("SEED_PEER_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| api_token.clone());
+        p2p::spawn_peer_gossip_loops(&peers_raw, peer_token, Arc::clone(&state));
+    }
+
     let app = Router::new()
         .route("/", get(dashboard))
         .route("/health", get(health))
@@ -1029,7 +1040,7 @@ mod tests {
     use super::*;
     use k256::schnorr::{Signature, VerifyingKey};
 
-    fn test_state() -> SeedState {
+    pub(crate) fn test_state() -> SeedState {
         let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
         let pubkey_bytes = signing_key.verifying_key().to_bytes();
         let pubkey_hex = hex::encode(pubkey_bytes);
