@@ -2,7 +2,7 @@
 import { finalizeEvent, getPublicKey, verifyEvent } from 'nostr-tools';
 import * as nip44 from 'nostr-tools/nip44';
 import { db, getSettings, putEventWithReplaceableRules } from '../lib/db';
-import { assessPubkey } from '../lib/heuristics';
+import { assessPubkey, detectBehavioralAutomation } from '../lib/heuristics';
 import { decryptLocalSecretKeyBytes } from '../lib/keystore';
 import { addToLocalBlacklist } from '../lib/moderation';
 import { countLeadingZeroBits, mineNip13Nonce } from '../lib/pow';
@@ -337,10 +337,13 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
     const powBits = countLeadingZeroBits(ev.id);
     const profile = await db.profiles.get(ev.pubkey);
     const isBot = isBotTaggedEvent(ev) || Boolean(profile?.bot);
+    const isSelf = Boolean(myPubkey && ev.pubkey === myPubkey);
+    let suspectedAutomated = false;
 
     // 7. Trust, Rate-Limit, PoW & Quarantine checks for remote events
     if (peerId !== 'local') {
       const trust = await assessPubkey(ev.pubkey, myPubkey);
+      suspectedAutomated = trust.suspectedAutomated;
 
       if (trust.isQuarantined) {
         rememberId(ev.id);
@@ -408,8 +411,18 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
     rememberId(ev.id);
     if (inserted) {
       await indexSideEffects(ev, myPubkey);
-      // Never gossip private kind: 10000 mute lists back out to public shards
-      if (ev.kind !== 10000) {
+
+      // Re-evaluate passive behavioral heuristics after persistence so an incoming
+      // post that crosses the 24/7 cadence or sub-human reply threshold is gated immediately.
+      if (!suspectedAutomated && peerId !== 'local' && !isBot && !isSelf && ev.kind === 1) {
+        const behavioral = await detectBehavioralAutomation(ev.pubkey, nowSec);
+        suspectedAutomated = behavioral.suspectedAutomated;
+      }
+
+      // Never gossip private kind: 10000 mute lists or behaviorally flagged
+      // non-declared-bot non-self events back out to public shards
+      const suppressGossip = suspectedAutomated && !isBot && !isSelf;
+      if (ev.kind !== 10000 && !suppressGossip) {
         accepted.push(ev);
       }
     }

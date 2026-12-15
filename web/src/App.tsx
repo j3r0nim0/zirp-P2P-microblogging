@@ -31,13 +31,16 @@ import { db, getSettings, updateSettings } from './lib/db';
 import { decodePubkeyInput, formatHandle, shortKey } from './lib/handles';
 import { assessPubkey } from './lib/heuristics';
 import {
+  exportLocalMnemonic,
   exportLocalNsec,
+  importLocalMnemonic,
   importLocalNsec,
   loadOrCreateIdentity,
   purgeLocalKeyAndData,
   type ActiveIdentity,
 } from './lib/keystore';
 import { mesh } from './lib/mesh';
+import { isValidMnemonicPhrase } from './lib/mnemonic';
 import { addToLocalBlacklist, removeFromLocalBlacklist } from './lib/moderation';
 import { MAX_POST_CHARS, sanitizePostText } from './lib/sanitizer';
 import { seedWelcomeBotIfFirstRun, WELCOME_BOT_PUBKEY } from './lib/welcomeBot';
@@ -62,7 +65,9 @@ export default function App() {
   const [showQrModal, setShowQrModal] = useState(false);
   const [followingSubTab, setFollowingSubTab] = useState<'posts' | 'friends'>('posts');
   const [exportedNsec, setExportedNsec] = useState<string | null>(null);
+  const [exportedMnemonic, setExportedMnemonic] = useState<string | null>(null);
   const [nsecCopied, setNsecCopied] = useState(false);
+  const [mnemonicCopied, setMnemonicCopied] = useState(false);
   const [importNsecInput, setImportNsecInput] = useState('');
   const [confirmRestoreNsec, setConfirmRestoreNsec] = useState(false);
   const [purgeStep, setPurgeStep] = useState<0 | 1 | 2 | 3>(0);
@@ -201,6 +206,7 @@ export default function App() {
   function closeKeyModal() {
     setShowKeyModal(false);
     setExportedNsec(null);
+    setExportedMnemonic(null);
     setImportNsecInput('');
     setConfirmRestoreNsec(false);
     setPurgeStep(0);
@@ -245,10 +251,13 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showQrModal]);
 
-  // Auto-hide revealed nsec after 20s and immediately on tab switch / window blur
+  // Auto-hide revealed secret backups after 20s and immediately on tab switch / window blur
   useEffect(() => {
-    if (!exportedNsec) return;
-    const clear = () => setExportedNsec(null);
+    if (!exportedNsec && !exportedMnemonic) return;
+    const clear = () => {
+      setExportedNsec(null);
+      setExportedMnemonic(null);
+    };
     const timer = window.setTimeout(clear, 20_000);
     window.addEventListener('blur', clear);
     document.addEventListener('visibilitychange', clear);
@@ -257,7 +266,7 @@ export default function App() {
       window.removeEventListener('blur', clear);
       document.removeEventListener('visibilitychange', clear);
     };
-  }, [exportedNsec]);
+  }, [exportedNsec, exportedMnemonic]);
 
   const liveValidation = useMemo(() => {
     if (draft.trim().length === 0) return null;
@@ -321,15 +330,18 @@ export default function App() {
       setIdentity(next);
       mesh.setMyPubkey(next.pubkey);
       setExportedNsec(null);
+      setExportedMnemonic(null);
     } catch (err) {
       setNip07Error(err instanceof Error ? err.message : 'NIP-07 extension unavailable');
     }
   }
 
   async function handleRevealNsec() {
-    const nsec = await exportLocalNsec();
+    const [nsec, phrase] = await Promise.all([exportLocalNsec(), exportLocalMnemonic()]);
     setExportedNsec(nsec);
+    setExportedMnemonic(phrase);
     setNsecCopied(false);
+    setMnemonicCopied(false);
   }
 
   async function safeCopy(text: string): Promise<boolean> {
@@ -346,6 +358,17 @@ export default function App() {
     if (await safeCopy(exportedNsec)) {
       setNsecCopied(true);
       setTimeout(() => setNsecCopied(false), 1500);
+      setTimeout(() => {
+        void navigator.clipboard.writeText('').catch(() => {});
+      }, 45_000);
+    }
+  }
+
+  async function handleCopyMnemonic() {
+    if (!exportedMnemonic) return;
+    if (await safeCopy(exportedMnemonic)) {
+      setMnemonicCopied(true);
+      setTimeout(() => setMnemonicCopied(false), 1500);
       setTimeout(() => {
         void navigator.clipboard.writeText('').catch(() => {});
       }, 45_000);
@@ -369,16 +392,26 @@ export default function App() {
       return;
     }
     try {
-      const restored = await importLocalNsec(importNsecInput);
+      const trimmed = importNsecInput.trim();
+      const words = trimmed.split(/\s+/);
+      let restored: ActiveIdentity;
+      if (words.length === 12 || isValidMnemonicPhrase(trimmed)) {
+        restored = await importLocalMnemonic(trimmed);
+      } else if (words.length > 1) {
+        throw new Error('Expected a valid 12-word recovery phrase or nsec1… key');
+      } else {
+        restored = await importLocalNsec(trimmed);
+      }
       setIdentity(restored);
       mesh.setMyPubkey(restored.pubkey);
       setExportedNsec(null);
+      setExportedMnemonic(null);
       setImportNsecInput('');
       setConfirmRestoreNsec(false);
       setImportNsecDone(true);
       setTimeout(() => setImportNsecDone(false), 4000);
     } catch (err) {
-      setImportNsecError(err instanceof Error ? err.message : 'Failed to import nsec');
+      setImportNsecError(err instanceof Error ? err.message : 'Failed to restore account');
       setConfirmRestoreNsec(false);
     }
   }
@@ -395,6 +428,7 @@ export default function App() {
   async function handleConfirmPurge() {
     await purgeLocalKeyAndData();
     setExportedNsec(null);
+    setExportedMnemonic(null);
     setIdentity(null);
     setShowKeyModal(false);
     setPurgeStep(0);
@@ -1089,32 +1123,64 @@ export default function App() {
             {identity.mode === 'local-webcrypto' && (
               <div className="mt-4 space-y-3 border-t border-zinc-800 pt-4">
                 {exportedNsec ? (
-                  <div>
-                    <div className="flex items-center justify-between">
-                      <label className="text-xs text-amber-400">
-                        Secret Key (nsec — keep private!)
-                      </label>
-                      <button
-                        type="button"
-                        onClick={handleCopyNsec}
-                        className="inline-flex items-center gap-1 text-xs text-amber-300 hover:text-amber-100"
-                      >
-                        {nsecCopied ? (
-                          <>
-                            <Check className="h-3.5 w-3.5 text-emerald-400" />
-                            Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3.5 w-3.5" />
-                            Copy nsec
-                          </>
-                        )}
-                      </button>
+                  <div className="space-y-3">
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs text-amber-400">
+                          Secret Key (nsec — keep private!)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleCopyNsec}
+                          className="inline-flex items-center gap-1 text-xs text-amber-300 hover:text-amber-100"
+                        >
+                          {nsecCopied ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" />
+                              Copy nsec
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <div className="mt-1 break-all rounded-lg border border-amber-500/30 bg-zinc-950 p-2.5 font-mono text-xs text-amber-200">
+                        {exportedNsec}
+                      </div>
                     </div>
-                    <div className="mt-1 break-all rounded-lg border border-amber-500/30 bg-zinc-950 p-2.5 font-mono text-xs text-amber-200">
-                      {exportedNsec}
-                    </div>
+
+                    {exportedMnemonic && (
+                      <div>
+                        <div className="flex items-center justify-between">
+                          <label className="text-xs text-amber-400">
+                            12-Word Recovery Phrase (BIP-39 — keep private!)
+                          </label>
+                          <button
+                            type="button"
+                            onClick={handleCopyMnemonic}
+                            className="inline-flex items-center gap-1 text-xs text-amber-300 hover:text-amber-100"
+                          >
+                            {mnemonicCopied ? (
+                              <>
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5" />
+                                Copy 12-Word Phrase
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <div className="mt-1 rounded-lg border border-amber-500/30 bg-zinc-950 p-2.5 font-mono text-xs leading-relaxed text-amber-200">
+                          {exportedMnemonic}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <button
@@ -1122,13 +1188,13 @@ export default function App() {
                     onClick={handleRevealNsec}
                     className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
                   >
-                    Reveal Backup Secret Key (nsec)
+                    Reveal Backup Key &amp; 12-Word Phrase
                   </button>
                 )}
 
                 <form onSubmit={handleImportNsec} className="space-y-2">
                   <label htmlFor="import-nsec-input" className="block text-xs text-zinc-400">
-                    Restore Account (Import nsec1… or 64-hex key)
+                    Restore Account (nsec1…, 64-hex, or 12-word phrase)
                   </label>
                   <div className="flex gap-2">
                     <input
@@ -1139,7 +1205,7 @@ export default function App() {
                         setImportNsecInput(e.target.value);
                         setConfirmRestoreNsec(false);
                       }}
-                      placeholder="nsec1..."
+                      placeholder="Paste nsec1… or 12-word recovery phrase"
                       autoComplete="off"
                       className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
                     />

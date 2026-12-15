@@ -1,7 +1,13 @@
-import { generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
+import { getPublicKey, nip19 } from 'nostr-tools';
 import { db } from './db';
+import {
+  deriveSecretFromMnemonic,
+  generateMnemonicPhrase,
+  normalizeMnemonicPhrase,
+} from './mnemonic';
 
 const PRIMARY_KEY_ID = 'primary-secp256k1';
+const MNEMONIC_KEY_ID = 'primary-bip39-mnemonic';
 
 export interface ActiveIdentity {
   pubkey: string;
@@ -24,11 +30,13 @@ async function saveEncryptedSecretKey(sk: Uint8Array): Promise<ActiveIdentity> {
     );
 
     const iv = crypto.getRandomValues(new Uint8Array(12));
+    const skCopy = Uint8Array.from(sk);
     const ciphertext = await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv },
       wrappingKey,
-      sk.buffer as ArrayBuffer
+      skCopy
     );
+    skCopy.fill(0);
 
     await db.keystore.put({
       id: PRIMARY_KEY_ID,
@@ -46,6 +54,39 @@ async function saveEncryptedSecretKey(sk: Uint8Array): Promise<ActiveIdentity> {
     };
   } finally {
     sk.fill(0);
+  }
+}
+
+/**
+ * Encrypts a normalized BIP-39 mnemonic phrase with its own non-extractable
+ * Web Crypto AES-GCM wrapping key in IndexedDB and zeroes plaintext bytes.
+ */
+async function saveEncryptedMnemonic(phrase: string, pubkey: string): Promise<void> {
+  const encoded = new TextEncoder().encode(normalizeMnemonicPhrase(phrase));
+  try {
+    const wrappingKey = await crypto.subtle.generateKey(
+      { name: 'AES-GCM', length: 256 },
+      false, // non-extractable
+      ['encrypt', 'decrypt']
+    );
+
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      wrappingKey,
+      encoded
+    );
+
+    await db.keystore.put({
+      id: MNEMONIC_KEY_ID,
+      wrappingKey,
+      iv,
+      ciphertext,
+      pubkey,
+      createdAt: Math.floor(Date.now() / 1000),
+    });
+  } finally {
+    encoded.fill(0);
   }
 }
 
@@ -72,7 +113,11 @@ export async function loadOrCreateIdentity(preferNip07 = false): Promise<ActiveI
     };
   }
 
-  return saveEncryptedSecretKey(generateSecretKey());
+  const phrase = generateMnemonicPhrase();
+  const sk = deriveSecretFromMnemonic(phrase);
+  const identity = await saveEncryptedSecretKey(sk);
+  await saveEncryptedMnemonic(phrase, identity.pubkey);
+  return identity;
 }
 
 /**
@@ -101,7 +146,21 @@ export async function importLocalNsec(rawInput: string): Promise<ActiveIdentity>
     sk = new Uint8Array(decoded.data);
   }
 
-  return saveEncryptedSecretKey(sk);
+  const identity = await saveEncryptedSecretKey(sk);
+  // Clear any previously stored mnemonic so a raw nsec import never exposes a stale phrase
+  await db.keystore.delete(MNEMONIC_KEY_ID);
+  return identity;
+}
+
+/**
+ * Validates a 12-word BIP-39 recovery phrase, derives its deterministic secp256k1
+ * secret key, and stores both encrypted at rest in IndexedDB.
+ */
+export async function importLocalMnemonic(phrase: string): Promise<ActiveIdentity> {
+  const sk = deriveSecretFromMnemonic(phrase);
+  const identity = await saveEncryptedSecretKey(sk);
+  await saveEncryptedMnemonic(phrase, identity.pubkey);
+  return identity;
 }
 
 /**
@@ -136,11 +195,38 @@ export async function exportLocalNsec(): Promise<string> {
 }
 
 /**
+ * Explicit user-triggered backup export of the 12-word BIP-39 phrase, if available.
+ * Returns null for identities imported from raw nsec/hex or created prior to BIP-39 support.
+ */
+export async function exportLocalMnemonic(): Promise<string | null> {
+  const [primary, rec] = await Promise.all([
+    db.keystore.get(PRIMARY_KEY_ID),
+    db.keystore.get(MNEMONIC_KEY_ID),
+  ]);
+  if (!primary || !rec || rec.pubkey !== primary.pubkey) {
+    return null;
+  }
+
+  const plainBuffer = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: new Uint8Array(rec.iv) },
+    rec.wrappingKey,
+    rec.ciphertext
+  );
+  const bytes = new Uint8Array(plainBuffer);
+  try {
+    return new TextDecoder().decode(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/**
  * Permanently erases the local encrypted keypair and wipes all IndexedDB
  * tables/storage from this browser origin.
  */
 export async function purgeLocalKeyAndData(): Promise<void> {
   await db.keystore.delete(PRIMARY_KEY_ID);
+  await db.keystore.delete(MNEMONIC_KEY_ID);
   await Promise.all(db.tables.map((table) => table.clear()));
   await db.delete();
 }

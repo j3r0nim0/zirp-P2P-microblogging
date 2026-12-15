@@ -10,6 +10,102 @@ export interface TrustAssessment {
   verifiedOperator?: string;
 }
 
+export interface BehavioralAssessment {
+  suspectedAutomated: boolean;
+  automationReason?: string;
+}
+
+export interface BehavioralPostSample {
+  created_at: number;
+  content: string;
+  reply_to?: string;
+}
+
+/**
+ * Evaluates passive behavioral heuristics on recent 48h kind: 1 posts:
+ * - Heuristic A: 24/7 no-sleep cadence (>= 22 distinct hourly buckets in 48h)
+ * - Heuristic B: Sub-human long reply latency (0..4s with > 150 chars, >= 3 times)
+ */
+export function evaluateBehavioralAutomation(
+  recent48h: BehavioralPostSample[],
+  parentCreatedAtById: ReadonlyMap<string, number>
+): BehavioralAssessment {
+  // Heuristic A: No-Sleep / 24/7 Cadence (>= 22 distinct hourly buckets in 48h)
+  if (recent48h.length >= 22) {
+    const hourBuckets = new Set(recent48h.map((e) => Math.floor(e.created_at / 3600) % 24));
+    if (hourBuckets.size >= 22) {
+      return {
+        suspectedAutomated: true,
+        automationReason: '24/7 no-sleep posting cadence detected',
+      };
+    }
+  }
+
+  // Heuristic B: Sub-human reply latency (<= 4s with > 150 chars, >= 3 occurrences)
+  const longReplies = recent48h.filter((e) => e.reply_to && e.content.length > 150);
+  if (longReplies.length >= 3) {
+    let fastCount = 0;
+    for (const reply of longReplies) {
+      if (!reply.reply_to) continue;
+      const parentCreatedAt = parentCreatedAtById.get(reply.reply_to);
+      if (
+        parentCreatedAt !== undefined &&
+        reply.created_at - parentCreatedAt >= 0 &&
+        reply.created_at - parentCreatedAt <= 4
+      ) {
+        fastCount++;
+      }
+    }
+    if (fastCount >= 3) {
+      return {
+        suspectedAutomated: true,
+        automationReason: 'Sub-human long-form reply latency detected',
+      };
+    }
+  }
+
+  return { suspectedAutomated: false };
+}
+
+/**
+ * Queries IndexedDB for a pubkey's last 48h kind: 1 posts and evaluates
+ * passive behavioral automation heuristics.
+ */
+export async function detectBehavioralAutomation(
+  targetPubkey: string,
+  nowSec = Math.floor(Date.now() / 1000)
+): Promise<BehavioralAssessment> {
+  const recent48h = await db.events
+    .where('[pubkey+created_at]')
+    .between([targetPubkey, nowSec - 48 * 3600], [targetPubkey, nowSec + 300])
+    .filter((e) => e.kind === 1)
+    .toArray();
+
+  const parentCreatedAtById = new Map<string, number>();
+  const hourBuckets =
+    recent48h.length >= 22
+      ? new Set(recent48h.map((e) => Math.floor(e.created_at / 3600) % 24))
+      : null;
+
+  if (!hourBuckets || hourBuckets.size < 22) {
+    const parentIds = Array.from(
+      new Set(
+        recent48h
+          .filter((e) => e.reply_to && e.content.length > 150)
+          .map((e) => e.reply_to as string)
+      )
+    );
+    if (parentIds.length > 0 && recent48h.filter((e) => e.reply_to && e.content.length > 150).length >= 3) {
+      const parents = await db.events.bulkGet(parentIds);
+      for (const parent of parents) {
+        if (parent) parentCreatedAtById.set(parent.id, parent.created_at);
+      }
+    }
+  }
+
+  return evaluateBehavioralAutomation(recent48h, parentCreatedAtById);
+}
+
 /**
  * Evaluates a pubkey's Multi-Path Web of Trust score, WoT report consensus,
  * subscribed NIP-32 mod pack labels, two-way operator claim, and velocity heuristics.
@@ -134,40 +230,9 @@ export async function assessPubkey(
   let automationReason: string | undefined;
 
   if (!profile?.bot) {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const recent48h = await db.events
-      .where('[pubkey+created_at]')
-      .between([targetPubkey, nowSec - 48 * 3600], [targetPubkey, nowSec + 300])
-      .filter((e) => e.kind === 1)
-      .toArray();
-
-    // Heuristic A: No-Sleep / 24/7 Cadence (>= 22 distinct hourly buckets in 48h)
-    if (recent48h.length >= 22) {
-      const hourBuckets = new Set(recent48h.map((e) => Math.floor(e.created_at / 3600) % 24));
-      if (hourBuckets.size >= 22) {
-        suspectedAutomated = true;
-        automationReason = '24/7 no-sleep posting cadence detected';
-      }
-    }
-
-    // Heuristic B: Sub-human reply latency (< 4s with > 150 chars, >= 3 occurrences)
-    if (!suspectedAutomated) {
-      const longReplies = recent48h.filter((e) => e.reply_to && e.content.length > 150);
-      if (longReplies.length >= 3) {
-        let fastCount = 0;
-        for (const reply of longReplies) {
-          if (!reply.reply_to) continue;
-          const parent = await db.events.get(reply.reply_to);
-          if (parent && reply.created_at - parent.created_at >= 0 && reply.created_at - parent.created_at <= 4) {
-            fastCount++;
-          }
-        }
-        if (fastCount >= 3) {
-          suspectedAutomated = true;
-          automationReason = 'Sub-human long-form reply latency detected';
-        }
-      }
-    }
+    const behavioral = await detectBehavioralAutomation(targetPubkey);
+    suspectedAutomated = behavioral.suspectedAutomated;
+    automationReason = behavioral.automationReason;
   }
 
   return {
