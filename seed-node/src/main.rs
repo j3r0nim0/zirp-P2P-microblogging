@@ -372,7 +372,34 @@ fn sign_mod_label_event(
     )
 }
 
-fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str> {
+fn parse_pubkey_hex(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Public key cannot be empty");
+    }
+
+    let bytes = if trimmed.to_ascii_lowercase().starts_with("npub1") {
+        let (hrp, data, _variant) =
+            bech32::decode(trimmed).map_err(|_| "Invalid bech32 npub key")?;
+        if hrp != "npub" {
+            return Err("Invalid bech32 HRP (expected npub)");
+        }
+        Vec::<u8>::from_base32(&data).map_err(|_| "Invalid base32 payload in npub")?
+    } else {
+        hex::decode(trimmed).map_err(|_| "Invalid hex public key")?
+    };
+
+    if bytes.len() != 32 {
+        return Err("Public key must be exactly 32 bytes");
+    }
+
+    Ok(hex::encode(bytes))
+}
+
+fn build_bot_profile_event_with_operator(
+    state: &SeedState,
+    operator_raw: Option<&str>,
+) -> Result<NostrEvent, &'static str> {
     let raw_name = std::env::var("SEED_BOT_NAME").unwrap_or_else(|_| "TweeterSeedBot".to_string());
     let raw_about = std::env::var("SEED_BOT_ABOUT")
         .unwrap_or_else(|_| "Automated plain-text feed from a Project Tweeter seed node.".to_string());
@@ -380,12 +407,23 @@ fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str
     let about = sanitize_text(&raw_about)
         .unwrap_or_else(|_| "Automated plain-text feed.".to_string());
 
-    let content = serde_json::json!({
-        "name": name,
-        "about": about,
-        "bot": true,
-    })
-    .to_string();
+    let mut meta = serde_json::Map::new();
+    meta.insert("name".to_string(), serde_json::Value::String(name));
+    meta.insert("about".to_string(), serde_json::Value::String(about));
+    meta.insert("bot".to_string(), serde_json::Value::Bool(true));
+
+    if let Some(op_raw) = operator_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        match parse_pubkey_hex(op_raw) {
+            Ok(op_hex) => {
+                meta.insert("operator".to_string(), serde_json::Value::String(op_hex));
+            }
+            Err(err) => {
+                warn!("Ignoring invalid SEED_BOT_OPERATOR: {err}");
+            }
+        }
+    }
+
+    let content = serde_json::Value::Object(meta).to_string();
 
     sign_nostr_event(
         state,
@@ -396,6 +434,11 @@ fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str
         ],
         content,
     )
+}
+
+fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str> {
+    let operator_raw = std::env::var("SEED_BOT_OPERATOR").ok();
+    build_bot_profile_event_with_operator(state, operator_raw.as_deref())
 }
 
 async fn relay_publisher_loop(
@@ -912,5 +955,27 @@ mod tests {
         );
 
         let _ = fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn parse_pubkey_hex_and_bot_operator_profile_metadata() {
+        let op = SigningKey::random(&mut rand::rngs::OsRng);
+        let op_bytes = op.verifying_key().to_bytes();
+        let op_hex = hex::encode(op_bytes);
+        let op_npub = encode_npub(&op_bytes).unwrap();
+        let op_nsec = encode_nsec(&op).unwrap();
+
+        assert_eq!(parse_pubkey_hex(&op_hex.to_uppercase()).unwrap(), op_hex);
+        assert_eq!(parse_pubkey_hex(&format!("  {op_npub}\n")).unwrap(), op_hex);
+        assert!(parse_pubkey_hex("").is_err());
+        assert!(parse_pubkey_hex("not-hex").is_err());
+        assert!(parse_pubkey_hex(&op_nsec).is_err());
+
+        let state = test_state();
+        let ev = build_bot_profile_event_with_operator(&state, Some(&op_npub)).unwrap();
+        assert_eq!(ev.kind, 0);
+        let parsed: serde_json::Value = serde_json::from_str(&ev.content).unwrap();
+        assert_eq!(parsed["bot"], true);
+        assert_eq!(parsed["operator"], op_hex);
     }
 }

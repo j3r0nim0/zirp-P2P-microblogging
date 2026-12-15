@@ -788,7 +788,12 @@ export default function App() {
         )}
 
         {tab === 'bots' && (
-          <BotsTab bots={discoveredBots} followedSet={followedSet} identity={identity} />
+          <BotsTab
+            bots={discoveredBots}
+            followedSet={followedSet}
+            identity={identity}
+            profilesMap={profilesMap}
+          />
         )}
 
         {tab === 'moderation' && <ModerationTab settings={settings} identity={identity} />}

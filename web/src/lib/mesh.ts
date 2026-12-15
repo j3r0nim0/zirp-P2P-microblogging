@@ -1010,6 +1010,47 @@ class MeshController {
     return !alreadyFollowing;
   }
 
+  /**
+   * Signs and broadcasts a kind: 3 follow list marking (or unmarking) `botPubkey`
+   * with the NIP-02 `"operator-of"` marker so peers can cryptographically verify
+   * the 2-way operator claim alongside the bot's kind: 0 `operator` field.
+   */
+  public async setBotOperatorClaim(
+    botPubkey: string,
+    claimed: boolean,
+    identity: ActiveIdentity
+  ): Promise<void> {
+    const existingEdges = await db.follows.where('follower').equals(identity.pubkey).toArray();
+    const hasEdge = existingEdges.some((e) => e.target === botPubkey);
+
+    const nextEdges = hasEdge
+      ? existingEdges.map((e) =>
+          e.target === botPubkey ? { ...e, marker: claimed ? 'operator-of' : undefined } : e
+        )
+      : claimed
+        ? [...existingEdges, { target: botPubkey, marker: 'operator-of' }]
+        : existingEdges;
+
+    const tags = nextEdges.map((e) =>
+      e.marker ? ['p', e.target, '', e.marker] : ['p', e.target]
+    );
+
+    await this.signAndBroadcast(
+      {
+        kind: 3,
+        created_at: Math.floor(Date.now() / 1000),
+        tags,
+        content: '',
+      },
+      identity
+    );
+
+    if (claimed && this.isLeader && botPubkey !== WELCOME_BOT_PUBKEY) {
+      void this.joinWotShards();
+      this.emitStatus();
+    }
+  }
+
   public async publishReport(
     targetPubkey: string,
     category: ReportCategory,
