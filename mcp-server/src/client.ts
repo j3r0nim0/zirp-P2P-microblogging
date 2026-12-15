@@ -52,6 +52,9 @@ export function validateSeedUrl(raw: string): string {
   if (parsed.username || parsed.password) {
     throw new Error('SEED_URL must not contain embedded credentials');
   }
+  if (parsed.search || parsed.hash) {
+    throw new Error('SEED_URL must not contain query parameters or hash fragments');
+  }
 
   const isLocalHttp =
     parsed.protocol === 'http:' &&
@@ -101,13 +104,18 @@ export class SeedNodeClient {
       method,
       headers,
       body,
+      redirect: 'error',
       signal: AbortSignal.timeout(10_000),
     });
 
     if (!res.ok) {
-      const errText = await res.text().catch(() => '');
+      const rawErrText = await res.text().catch(() => '');
+      const cleanErrText = rawErrText
+        .replace(/[\u0000-\u001f\u007f]/g, ' ')
+        .trim()
+        .slice(0, 300);
       throw new Error(
-        `Seed node ${method} ${path} failed (${res.status}): ${errText || res.statusText}`
+        `Seed node ${method} ${path} failed (${res.status}): ${cleanErrText || res.statusText}`
       );
     }
 

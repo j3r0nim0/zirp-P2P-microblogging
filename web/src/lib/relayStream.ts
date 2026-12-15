@@ -25,9 +25,36 @@ interface RelayConnectionState {
 }
 
 const WS_OPEN = typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'number' ? WebSocket.OPEN : 1;
+const TEXT_ENCODER = new TextEncoder();
+
+function isPrivateOrLocalHost(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) {
+    return true;
+  }
+  const m172 = /^172\.(\d{1,3})\./.exec(host);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(host) || /^fe80:/i.test(host)) {
+    return true;
+  }
+  return false;
+}
 
 /**
- * Validates and normalizes a WebSocket relay URL, allowing `wss://` only.
+ * Validates and normalizes a public WebSocket relay URL (`wss://` only, no credentials or private/local hosts).
  */
 export function isValidWssUrl(raw: string): string | null {
   if (typeof raw !== 'string') return null;
@@ -37,6 +64,7 @@ export function isValidWssUrl(raw: string): string | null {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'wss:' || !parsed.hostname) return null;
     if (parsed.username || parsed.password) return null;
+    if (isPrivateOrLocalHost(parsed.hostname)) return null;
     return trimmed.replace(/^wss:\/\//i, 'wss://');
   } catch {
     return null;
@@ -301,6 +329,12 @@ export class RelayStreamManager {
       if (this.stopped || state.generation !== this.generation) return;
       const raw = typeof msg.data === 'string' ? msg.data : String(msg.data ?? '');
       if (raw.length > this.maxFrameBytes) return;
+      if (
+        raw.length > Math.floor(this.maxFrameBytes / 3) &&
+        TEXT_ENCODER.encode(raw).byteLength > this.maxFrameBytes
+      ) {
+        return;
+      }
 
       let parsed: unknown;
       try {
@@ -344,13 +378,15 @@ export class RelayStreamManager {
     if (this.stopped || state.generation !== this.generation) return;
     if (state.reconnectTimer !== undefined) return;
 
-    const delay = Math.min(this.maxBackoffMs, this.baseBackoffMs * Math.pow(2, state.attempt));
-    state.attempt += 1;
+    const baseDelay = Math.min(this.maxBackoffMs, this.baseBackoffMs * Math.pow(2, state.attempt));
+    const jitter = Math.floor(baseDelay * 0.25 * Math.random());
+    const jitteredDelay = baseDelay + jitter;
+    state.attempt = Math.min(state.attempt + 1, 10);
 
     state.reconnectTimer = setTimeout(() => {
       state.reconnectTimer = undefined;
       if (this.stopped || state.generation !== this.generation) return;
       this.connectRelay(state);
-    }, delay);
+    }, jitteredDelay);
   }
 }

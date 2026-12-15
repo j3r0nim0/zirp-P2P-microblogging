@@ -166,7 +166,7 @@ export async function runLruEviction(myPubkey?: string): Promise<number> {
 
   const isPinned = (ev: StoredEvent) =>
     (ev.kind === 10000 && ev.pubkey === myPubkey) ||
-    ((ev.kind === 0 || ev.kind === 3) && pinnedPubkeys.has(ev.pubkey));
+    ((ev.kind === 0 || ev.kind === 3 || ev.kind === 10002) && pinnedPubkeys.has(ev.pubkey));
 
   let evicted = 0;
 

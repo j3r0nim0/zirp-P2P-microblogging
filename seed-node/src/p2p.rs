@@ -4,11 +4,11 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashSet, VecDeque},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest, Message as TungsteniteMessage,
+    client::IntoClientRequest, protocol::WebSocketConfig, Message as TungsteniteMessage,
 };
 use tracing::{info, warn};
 
@@ -17,10 +17,17 @@ use crate::{
     NostrEvent, SeedState, MAX_RAW_INPUT_BYTES,
 };
 
-const MAX_SEEN_EVENT_IDS: usize = 5_000;
+const MAX_SEEN_EVENT_IDS: usize = 10_000;
 const MAX_FUTURE_SKEW_SECS: u64 = 300;
 const MAX_EVENT_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const RECONNECT_DELAY_SECS: u64 = 10;
+const MAX_PEER_FRAME_BYTES: usize = 16_384;
+const MAX_EVENT_SERIALIZED_BYTES: usize = 8_192;
+const MAX_EVENT_TAGS: usize = 50;
+const MAX_TAG_ITEMS: usize = 8;
+const MAX_TAG_ITEM_CHARS: usize = 256;
+const MAX_PEER_EVENTS_PER_MIN: usize = 120;
+const ALLOWED_KINDS: &[u16] = &[0, 1, 3, 6, 1984, 1985, 10002];
 
 /// Bounded FIFO + HashSet deduplication cache for gossiped event IDs.
 pub(crate) struct SeenIds {
@@ -62,7 +69,7 @@ fn is_valid_port(port_str: &str) -> bool {
     !port_str.is_empty() && port_str.parse::<u16>().is_ok()
 }
 
-fn is_valid_peer_url(raw: &str) -> bool {
+pub(crate) fn is_valid_peer_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed
@@ -183,9 +190,12 @@ fn validate_kind0_metadata(content: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Verifies a NIP-01 Nostr event's ID hash, BIP-340 Schnorr signature, timestamp window,
-/// and Project Tweeter content sanitization rules.
+/// Verifies a NIP-01 Nostr event's structural bounds, kind allowlist, timestamp window,
+/// content sanitization, ID hash, and BIP-340 Schnorr signature.
 pub(crate) fn verify_nostr_event(ev: &NostrEvent) -> Result<(), &'static str> {
+    if !ALLOWED_KINDS.contains(&ev.kind) {
+        return Err("Event kind is not allowed");
+    }
     if !is_hex64(&ev.id) {
         return Err("Event id must be 64 lowercase hex characters");
     }
@@ -194,6 +204,15 @@ pub(crate) fn verify_nostr_event(ev: &NostrEvent) -> Result<(), &'static str> {
     }
     if ev.sig.len() != 128 || !ev.sig.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
         return Err("Event sig must be 128 lowercase hex characters");
+    }
+
+    if ev.tags.len() > MAX_EVENT_TAGS {
+        return Err("Event exceeds max 50 tags");
+    }
+    for tag in &ev.tags {
+        if tag.len() > MAX_TAG_ITEMS || tag.iter().any(|item| item.chars().count() > MAX_TAG_ITEM_CHARS) {
+            return Err("Event tag exceeds item count or length bound");
+        }
     }
 
     let now = SystemTime::now()
@@ -206,22 +225,6 @@ pub(crate) fn verify_nostr_event(ev: &NostrEvent) -> Result<(), &'static str> {
     if ev.created_at < now.saturating_sub(MAX_EVENT_AGE_SECS) {
         return Err("Event created_at is older than 30 days");
     }
-
-    let serialized =
-        serde_json::to_string(&(0u8, &ev.pubkey, ev.created_at, ev.kind, &ev.tags, &ev.content))
-            .map_err(|_| "Failed to serialize NIP-01 event")?;
-    let expected_id_bytes: [u8; 32] = Sha256::digest(serialized.as_bytes()).into();
-    if hex::encode(expected_id_bytes) != ev.id {
-        return Err("Event ID does not match NIP-01 SHA-256 hash");
-    }
-
-    let pubkey_bytes = hex::decode(&ev.pubkey).map_err(|_| "Invalid hex pubkey")?;
-    let vk = VerifyingKey::from_bytes(&pubkey_bytes).map_err(|_| "Invalid secp256k1 pubkey")?;
-    let sig_bytes = hex::decode(&ev.sig).map_err(|_| "Invalid hex signature")?;
-    let sig =
-        Signature::try_from(sig_bytes.as_slice()).map_err(|_| "Invalid BIP-340 signature bytes")?;
-    vk.verify_raw(&expected_id_bytes, &sig)
-        .map_err(|_| "Invalid BIP-340 Schnorr signature")?;
 
     match ev.kind {
         0 => validate_kind0_metadata(&ev.content)?,
@@ -243,7 +246,35 @@ pub(crate) fn verify_nostr_event(ev: &NostrEvent) -> Result<(), &'static str> {
         }
     }
 
+    let serialized =
+        serde_json::to_string(&(0u8, &ev.pubkey, ev.created_at, ev.kind, &ev.tags, &ev.content))
+            .map_err(|_| "Failed to serialize NIP-01 event")?;
+    if serialized.len() > MAX_EVENT_SERIALIZED_BYTES {
+        return Err("Serialized event exceeds 8192 byte limit");
+    }
+
+    let expected_id_bytes: [u8; 32] = Sha256::digest(serialized.as_bytes()).into();
+    if hex::encode(expected_id_bytes) != ev.id {
+        return Err("Event ID does not match NIP-01 SHA-256 hash");
+    }
+
+    let pubkey_bytes = hex::decode(&ev.pubkey).map_err(|_| "Invalid hex pubkey")?;
+    let vk = VerifyingKey::from_bytes(&pubkey_bytes).map_err(|_| "Invalid secp256k1 pubkey")?;
+    let sig_bytes = hex::decode(&ev.sig).map_err(|_| "Invalid hex signature")?;
+    let sig =
+        Signature::try_from(sig_bytes.as_slice()).map_err(|_| "Invalid BIP-340 signature bytes")?;
+    vk.verify_raw(&expected_id_bytes, &sig)
+        .map_err(|_| "Invalid BIP-340 Schnorr signature")?;
+
     Ok(())
+}
+
+fn sanitize_log_id(raw_id: &str) -> String {
+    raw_id
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(64)
+        .collect()
 }
 
 fn parse_peer_event(raw: &str) -> Option<NostrEvent> {
@@ -265,6 +296,9 @@ pub(crate) async fn handle_peer_text(
     seen_ids: &Mutex<SeenIds>,
     state: &SeedState,
 ) -> bool {
+    if raw.len() > MAX_PEER_FRAME_BYTES {
+        return false;
+    }
     let Some(ev) = parse_peer_event(raw) else {
         return false;
     };
@@ -277,7 +311,7 @@ pub(crate) async fn handle_peer_text(
     }
 
     if let Err(err) = verify_nostr_event(&ev) {
-        warn!("Rejected peer event {}: {err}", ev.id);
+        warn!("Rejected peer event {}: {err}", sanitize_log_id(&ev.id));
         return false;
     }
 
@@ -289,8 +323,8 @@ pub(crate) async fn handle_peer_text(
     }
 
     let already_cached = {
-        let cache = state.cache.read().await;
-        cache.iter().any(|existing| existing.id == ev.id)
+        let cache_ids = state.cache_ids.read().await;
+        cache_ids.contains(&ev.id)
     };
     if already_cached {
         return false;
@@ -302,11 +336,16 @@ pub(crate) async fn handle_peer_text(
 
 async fn peer_gossip_loop(
     peer_url: String,
-    peer_token: String,
+    peer_token: Option<String>,
     seen_ids: Arc<Mutex<SeenIds>>,
     state: Arc<SeedState>,
 ) {
     let ws_url = ensure_ws_endpoint(&peer_url);
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_PEER_FRAME_BYTES))
+        .max_frame_size(Some(MAX_PEER_FRAME_BYTES));
+    let mut ingress_times: VecDeque<Instant> = VecDeque::with_capacity(MAX_PEER_EVENTS_PER_MIN);
+
     loop {
         let mut request = match ws_url.as_str().into_client_request() {
             Ok(req) => req,
@@ -315,8 +354,8 @@ async fn peer_gossip_loop(
                 return;
             }
         };
-        if !peer_token.is_empty() {
-            match format!("Bearer {peer_token}").parse() {
+        if let Some(ref token) = peer_token {
+            match format!("Bearer {token}").parse() {
                 Ok(header_val) => {
                     request.headers_mut().insert("Authorization", header_val);
                 }
@@ -327,13 +366,25 @@ async fn peer_gossip_loop(
             }
         }
 
-        match tokio_tungstenite::connect_async(request).await {
+        match tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false).await {
             Ok((ws, _)) => {
                 info!("Connected to peer seed {ws_url}");
                 let (mut write, mut read) = ws.split();
                 while let Some(frame) = read.next().await {
                     match frame {
                         Ok(TungsteniteMessage::Text(txt)) => {
+                            let now = Instant::now();
+                            while let Some(&front) = ingress_times.front() {
+                                if now.duration_since(front) >= Duration::from_secs(60) {
+                                    ingress_times.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if ingress_times.len() >= MAX_PEER_EVENTS_PER_MIN {
+                                continue;
+                            }
+                            ingress_times.push_back(now);
                             let _ = handle_peer_text(&txt, &seen_ids, &state).await;
                         }
                         Ok(TungsteniteMessage::Ping(payload)) => {
@@ -363,9 +414,10 @@ async fn peer_gossip_loop(
 }
 
 /// Spawns one WebSocket gossip listener task per valid peer seed URL in `peers_raw`.
+/// Remote `wss://` peers require an explicit `SEED_PEER_TOKEN` and are skipped otherwise.
 pub(crate) fn spawn_peer_gossip_loops(
     peers_raw: &str,
-    peer_token: String,
+    peer_token: Option<String>,
     state: Arc<SeedState>,
 ) {
     let peers = parse_seed_peers(peers_raw);
@@ -375,6 +427,10 @@ pub(crate) fn spawn_peer_gossip_loops(
 
     let seen_ids = Arc::new(Mutex::new(SeenIds::new(MAX_SEEN_EVENT_IDS)));
     for peer_url in peers {
+        if peer_url.starts_with("wss://") && peer_token.is_none() {
+            warn!("Skipping remote peer {peer_url}: SEED_PEER_TOKEN must be explicitly set for wss:// peers");
+            continue;
+        }
         let token = peer_token.clone();
         let seen = Arc::clone(&seen_ids);
         let st = Arc::clone(&state);
@@ -550,12 +606,44 @@ mod tests {
             vec![],
             "Local event echoed back.",
         );
-        {
-            let mut cache = state.cache.write().await;
-            cache.push_back(local_ev.clone());
-        }
+        let mut cache = state.cache.write().await;
+        let mut cache_ids = state.cache_ids.write().await;
+        cache.push_back(local_ev.clone());
+        cache_ids.insert(local_ev.id.clone());
+        drop(cache_ids);
+        drop(cache);
         let local_raw = serde_json::to_string(&local_ev).unwrap();
         assert!(!handle_peer_text(&local_raw, &seen, &state).await);
         assert_eq!(state.cache.read().await.len(), 2);
+    }
+
+    #[test]
+    fn verify_nostr_event_rejects_disallowed_kinds_and_oversized_tags() {
+        let key = SigningKey::random(&mut rand::rngs::OsRng);
+        let now = now_secs();
+
+        // Private mute list kind: 10000 and unknown kind: 9999 must be rejected
+        let mute_ev = sign_custom_event(&key, 10000, now, vec![], "secret");
+        assert!(verify_nostr_event(&mute_ev).is_err());
+
+        let unknown_ev = sign_custom_event(&key, 9999, now, vec![], "unknown");
+        assert!(verify_nostr_event(&unknown_ev).is_err());
+
+        // > 50 tags must be rejected
+        let many_tags: Vec<Vec<String>> = (0..51)
+            .map(|i| vec!["t".to_string(), format!("tag-{i}")])
+            .collect();
+        let oversized_tags_ev = sign_custom_event(&key, 1, now, many_tags, "Valid note");
+        assert!(verify_nostr_event(&oversized_tags_ev).is_err());
+
+        // Allowed NIP-65 kind: 10002 succeeds
+        let nip65 = sign_custom_event(
+            &key,
+            10002,
+            now,
+            vec![vec!["r".to_string(), "wss://relay.primal.net".to_string()]],
+            "",
+        );
+        assert!(verify_nostr_event(&nip65).is_ok());
     }
 }

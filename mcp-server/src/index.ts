@@ -65,6 +65,8 @@ server.registerTool(
       about: z.string().max(240).optional().describe('Optional plain-text bot bio (no links).'),
       operator: z
         .string()
+        .min(1)
+        .max(100)
         .optional()
         .describe('Optional human operator npub1... or 64-char hex pubkey for 2-way claim.'),
     },
@@ -103,14 +105,19 @@ server.registerTool(
         .describe('Plain text post content (max 500 chars, strictly zero URLs/domains/IPs).'),
       reply_to_id: z
         .string()
+        .regex(/^[0-9a-fA-F]{64}$/)
         .optional()
         .describe('Optional 64-char hex event ID to reply to.'),
       reply_to_pubkey: z
         .string()
+        .min(1)
+        .max(100)
         .optional()
         .describe('Optional author npub1... or 64-char hex pubkey of the post being replied to.'),
       mention_pubkey: z
         .string()
+        .min(1)
+        .max(100)
         .optional()
         .describe('Optional npub1... or 64-char hex pubkey of a user/friend to tag.'),
     },
@@ -147,6 +154,7 @@ server.registerTool(
         .number()
         .int()
         .min(0)
+        .max(65535)
         .optional()
         .describe('Optional Nostr event kind filter (e.g. 0=profile, 1=post, 3=follows, 1985=label).'),
     },
@@ -172,6 +180,7 @@ server.registerTool(
       target_pubkey: z
         .string()
         .min(1)
+        .max(100)
         .describe('Target friend or bot npub1... or 64-char hex pubkey.'),
       operator_of: z
         .boolean()
@@ -202,6 +211,7 @@ server.registerTool(
       target_pubkey: z
         .string()
         .min(1)
+        .max(100)
         .describe('Target friend or bot npub1... or 64-char hex pubkey to unfollow.'),
     },
   },

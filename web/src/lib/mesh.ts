@@ -92,6 +92,8 @@ class MeshController {
   private relayStream: RelayStreamManager;
   private streamBuffer = new Map<string, NostrEvent>();
   private streamFlushTimer: number | null = null;
+  private streamFlushing = false;
+  private streamRestartTimer: number | null = null;
 
   constructor() {
     this.relayStream = new RelayStreamManager({
@@ -350,6 +352,13 @@ class MeshController {
       };
 
       const timer = window.setTimeout(finish, timeoutMs);
+      const isAllowedQueryUrl =
+        Boolean(isValidWssUrl(url)) ||
+        /^ws:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(url.trim());
+      if (!isAllowedQueryUrl) {
+        finish();
+        return;
+      }
 
       try {
         ws = new WebSocket(url);
@@ -359,6 +368,12 @@ class MeshController {
         ws.onmessage = (msg) => {
           const raw = String(msg.data ?? '');
           if (raw.length > 16_384) return;
+          if (
+            raw.length > Math.floor(16_384 / 3) &&
+            new TextEncoder().encode(raw).byteLength > 16_384
+          ) {
+            return;
+          }
           try {
             const parsed = JSON.parse(raw);
             if (!Array.isArray(parsed)) return;
@@ -488,7 +503,28 @@ class MeshController {
       clearTimeout(this.streamFlushTimer);
       this.streamFlushTimer = null;
     }
+    if (this.streamRestartTimer !== null) {
+      clearTimeout(this.streamRestartTimer);
+      this.streamRestartTimer = null;
+    }
     this.streamBuffer.clear();
+  }
+
+  private scheduleRelayStreamRestart(): void {
+    if (!this.isLeader || !this.hybridRelaySync || this.streamRestartTimer !== null) return;
+    this.streamRestartTimer = window.setTimeout(() => {
+      this.streamRestartTimer = null;
+      if (!this.isLeader || !this.hybridRelaySync) return;
+      void (async () => {
+        const { read } = await this.getOutboxRelays();
+        const current = this.relayStream.getActiveRelays();
+        const changed =
+          read.length !== current.length || read.some((url, idx) => current[idx] !== url);
+        if (changed && this.hybridRelaySync) {
+          this.relayStream.start(read, () => this.buildLiveStreamFilters());
+        }
+      })();
+    }, 2000);
   }
 
   private handleStreamedRelayEvents(events: NostrEvent[]): void {
@@ -498,7 +534,7 @@ class MeshController {
       if (!ev || typeof ev.id !== 'string') continue;
       // Keep kind: 10000 mute lists and local welcome bot strictly excluded
       if (ev.kind === 10000 || ev.pubkey === WELCOME_BOT_PUBKEY) continue;
-      if (!this.streamBuffer.has(ev.id)) {
+      if (!this.streamBuffer.has(ev.id) && this.streamBuffer.size < 200) {
         this.streamBuffer.set(ev.id, ev);
       }
     }
@@ -515,7 +551,8 @@ class MeshController {
   }
 
   private async flushStreamBuffer(): Promise<void> {
-    if (this.streamBuffer.size === 0) return;
+    if (this.streamFlushing || this.streamBuffer.size === 0) return;
+    this.streamFlushing = true;
     const events = Array.from(this.streamBuffer.values());
     this.streamBuffer.clear();
     if (this.streamFlushTimer !== null) {
@@ -534,17 +571,16 @@ class MeshController {
       if (res.type === 'INGEST_RESULT' && res.accepted.length > 0) {
         this.gossipEvents(res.accepted);
         if (this.hybridRelaySync && res.accepted.some((ev) => ev.kind === 10002)) {
-          const { read } = await this.getOutboxRelays();
-          const current = this.relayStream.getActiveRelays();
-          const changed =
-            read.length !== current.length || read.some((url, idx) => current[idx] !== url);
-          if (changed && this.hybridRelaySync) {
-            this.relayStream.start(read, () => this.buildLiveStreamFilters());
-          }
+          this.scheduleRelayStreamRestart();
         }
       }
     } catch {
       // Stream ingest is best-effort; WebRTC mesh remains primary
+    } finally {
+      this.streamFlushing = false;
+      if (this.streamBuffer.size > 0 && this.hybridRelaySync) {
+        void this.flushStreamBuffer();
+      }
     }
   }
 
