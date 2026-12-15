@@ -10,7 +10,7 @@ export const MAX_EVENT_BYTES_FOLLOW_LIST = 8192;
 export const MAX_TAGS_DEFAULT = 50;
 export const MAX_TAGS_FOLLOW_LIST = 500;
 
-export const ALLOWED_KINDS = new Set<number>([0, 1, 3, 6, 1984, 1985, 10000]);
+export const ALLOWED_KINDS = new Set<number>([0, 1, 3, 6, 1984, 1985, 10000, 10002]);
 
 export const ALLOWED_REPORT_CATEGORIES = new Set<ReportCategory>([
   'spam',
@@ -193,6 +193,10 @@ export function validateEventEnvelope(
 
   if (event.kind === 10000 && event.tags.length > 0) {
     return { ok: false, reason: 'kind 10000 must not contain plaintext outer tags' };
+  }
+
+  if (event.kind === 10002 && event.content.length > 0) {
+    return { ok: false, reason: 'kind 10002 must have empty content' };
   }
 
   if (event.kind === 1984) {

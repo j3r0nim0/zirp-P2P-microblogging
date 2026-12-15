@@ -15,6 +15,12 @@ import {
   shouldAcceptPeer,
 } from './overlay';
 import {
+  RelayStreamManager,
+  buildNip65EventTemplate,
+  isValidWssUrl,
+  parseNip65Relays,
+} from './relayStream';
+import {
   DEFAULT_ICE_SERVERS,
   DEFAULT_NOSTR_RELAYS,
   buildRelaySyncFilters,
@@ -45,6 +51,7 @@ const MAX_GLOBAL_EGRESS_PER_MIN = 240;
 const MAX_OFFERED_IDS_PER_PEER = 500;
 const MAX_SHED_MAP_SIZE = 2000;
 const WORKER_TIMEOUT_MS = 15_000;
+const MAX_OUTBOX_RELAYS = 12;
 
 type StatusListener = (status: MeshStatus) => void;
 
@@ -82,8 +89,15 @@ class MeshController {
   private forceTurnRelay = false;
   private hybridRelaySync = false;
   private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
+  private relayStream: RelayStreamManager;
+  private streamBuffer = new Map<string, NostrEvent>();
+  private streamFlushTimer: number | null = null;
 
   constructor() {
+    this.relayStream = new RelayStreamManager({
+      onEvents: (events) => this.handleStreamedRelayEvents(events),
+    });
+
     this.worker = new Worker(new URL('../worker/crypto.worker.ts', import.meta.url), {
       type: 'module',
     });
@@ -128,6 +142,9 @@ class MeshController {
     this.myPubkey = pubkey;
     if (this.isLeader) {
       void this.joinWotShards();
+      if (this.hybridRelaySync) {
+        void this.startRelayStream();
+      }
     }
   }
 
@@ -260,6 +277,9 @@ class MeshController {
 
     await this.joinWotShards();
     void this.syncBotsFromRelays();
+    if (this.hybridRelaySync) {
+      void this.startRelayStream();
+    }
 
     const scheduleRelaySync = () => {
       const delay = 60_000 + Math.floor(Math.random() * 25_000);
@@ -364,8 +384,167 @@ class MeshController {
 
   public setHybridRelaySync(enabled: boolean) {
     this.hybridRelaySync = enabled;
-    if (enabled && this.isLeader) {
+    if (!this.isLeader) return;
+    if (enabled) {
       void this.syncBotsFromRelays();
+      void this.startRelayStream();
+    } else {
+      this.stopRelayStream();
+    }
+  }
+
+  private async getOutboxRelays(): Promise<{ read: string[]; write: string[] }> {
+    if (this.mode === 'ws-fallback') {
+      return { read: this.activeRelays, write: this.activeRelays };
+    }
+
+    const readSet = new Set<string>();
+    const writeSet = new Set<string>();
+    for (const r of this.activeRelays) {
+      const valid = isValidWssUrl(r);
+      if (valid) {
+        readSet.add(valid);
+        writeSet.add(valid);
+      }
+    }
+
+    try {
+      const nip65Events = await db.events.where('kind').equals(10002).toArray();
+      const followTargets = new Set<string>();
+      if (this.myPubkey) {
+        const edges = await db.follows.where('follower').equals(this.myPubkey).toArray();
+        for (const edge of edges) {
+          if (edge.target !== WELCOME_BOT_PUBKEY) {
+            followTargets.add(edge.target);
+          }
+        }
+      }
+
+      const followedWriteCounts = new Map<string, number>();
+      for (const ev of nip65Events) {
+        if (ev.pubkey === WELCOME_BOT_PUBKEY) continue;
+        const parsed = parseNip65Relays(ev);
+        if (this.myPubkey && ev.pubkey === this.myPubkey) {
+          for (const url of parsed.read) {
+            if (readSet.size < MAX_OUTBOX_RELAYS) readSet.add(url);
+          }
+          for (const url of parsed.write) {
+            if (writeSet.size < MAX_OUTBOX_RELAYS) writeSet.add(url);
+          }
+        } else if (followTargets.has(ev.pubkey)) {
+          // NIP-65 outbox model: fetch from followed authors' write relays
+          for (const url of parsed.write) {
+            followedWriteCounts.set(url, (followedWriteCounts.get(url) ?? 0) + 1);
+          }
+        }
+      }
+
+      const rankedFollowRelays = Array.from(followedWriteCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([url]) => url);
+      for (const url of rankedFollowRelays) {
+        if (readSet.size >= MAX_OUTBOX_RELAYS) break;
+        readSet.add(url);
+      }
+    } catch {
+      // Fallback to activeRelays if IndexedDB lookup fails
+    }
+
+    return {
+      read: Array.from(readSet).slice(0, MAX_OUTBOX_RELAYS),
+      write: Array.from(writeSet).slice(0, MAX_OUTBOX_RELAYS),
+    };
+  }
+
+  private async buildLiveStreamFilters(): Promise<Record<string, unknown>[]> {
+    const since = Math.floor(Date.now() / 1000) - 300;
+    const packs = await db.mod_packs.toArray();
+    let followedPubkeys: string[] = [];
+    if (this.hybridRelaySync && this.myPubkey) {
+      const follows = await db.follows.where('follower').equals(this.myPubkey).toArray();
+      followedPubkeys = follows.map((edge) => edge.target);
+    }
+
+    return buildRelaySyncFilters({
+      since,
+      modPackPubkeys: packs.map((p) => p.pubkey),
+      hybridEnabled: this.hybridRelaySync,
+      myPubkey: this.myPubkey,
+      followedPubkeys,
+      excludePubkeys: [WELCOME_BOT_PUBKEY],
+    });
+  }
+
+  private async startRelayStream(): Promise<void> {
+    if (!this.isLeader || !this.hybridRelaySync || this.activeRelays.length === 0) return;
+    const { read } = await this.getOutboxRelays();
+    if (!this.isLeader || !this.hybridRelaySync || read.length === 0) return;
+    this.relayStream.start(read, () => this.buildLiveStreamFilters());
+  }
+
+  private stopRelayStream(): void {
+    this.relayStream.stop();
+    if (this.streamFlushTimer !== null) {
+      clearTimeout(this.streamFlushTimer);
+      this.streamFlushTimer = null;
+    }
+    this.streamBuffer.clear();
+  }
+
+  private handleStreamedRelayEvents(events: NostrEvent[]): void {
+    if (!this.isLeader || !this.hybridRelaySync) return;
+
+    for (const ev of events) {
+      if (!ev || typeof ev.id !== 'string') continue;
+      // Keep kind: 10000 mute lists and local welcome bot strictly excluded
+      if (ev.kind === 10000 || ev.pubkey === WELCOME_BOT_PUBKEY) continue;
+      if (!this.streamBuffer.has(ev.id)) {
+        this.streamBuffer.set(ev.id, ev);
+      }
+    }
+
+    if (this.streamBuffer.size === 0) return;
+    if (this.streamBuffer.size >= 25) {
+      void this.flushStreamBuffer();
+    } else if (this.streamFlushTimer === null) {
+      this.streamFlushTimer = window.setTimeout(() => {
+        this.streamFlushTimer = null;
+        void this.flushStreamBuffer();
+      }, 75);
+    }
+  }
+
+  private async flushStreamBuffer(): Promise<void> {
+    if (this.streamBuffer.size === 0) return;
+    const events = Array.from(this.streamBuffer.values());
+    this.streamBuffer.clear();
+    if (this.streamFlushTimer !== null) {
+      clearTimeout(this.streamFlushTimer);
+      this.streamFlushTimer = null;
+    }
+
+    try {
+      const res = await this.callWorker({
+        type: 'INGEST_EVENTS',
+        requestId: crypto.randomUUID(),
+        events,
+        peerId: 'nostr-relay-stream',
+        myPubkey: this.myPubkey,
+      });
+      if (res.type === 'INGEST_RESULT' && res.accepted.length > 0) {
+        this.gossipEvents(res.accepted);
+        if (this.hybridRelaySync && res.accepted.some((ev) => ev.kind === 10002)) {
+          const { read } = await this.getOutboxRelays();
+          const current = this.relayStream.getActiveRelays();
+          const changed =
+            read.length !== current.length || read.some((url, idx) => current[idx] !== url);
+          if (changed && this.hybridRelaySync) {
+            this.relayStream.start(read, () => this.buildLiveStreamFilters());
+          }
+        }
+      }
+    } catch {
+      // Stream ingest is best-effort; WebRTC mesh remains primary
     }
   }
 
@@ -419,10 +598,22 @@ class MeshController {
   }
 
   private async publishEventToRelays(event: NostrEvent): Promise<void> {
-    if (!this.isLeader || !this.hybridRelaySync || this.activeRelays.length === 0) return;
+    if (!this.isLeader || this.activeRelays.length === 0) return;
     if (event.kind === 10000 || event.pubkey === WELCOME_BOT_PUBKEY) return;
+    if (!this.hybridRelaySync && event.kind !== 10002) return;
+
+    const { write } = await this.getOutboxRelays();
+    const targetSet = new Set<string>(write);
+    if (event.kind === 10002 && this.mode === 'nostr-relays') {
+      const parsed = parseNip65Relays(event);
+      for (const url of parsed.write) {
+        if (targetSet.size >= MAX_OUTBOX_RELAYS) break;
+        targetSet.add(url);
+      }
+    }
+
     await Promise.allSettled(
-      this.activeRelays.map((relay) => this.publishEventToRelay(relay, event))
+      Array.from(targetSet).map((relay) => this.publishEventToRelay(relay, event))
     );
   }
 
@@ -452,7 +643,11 @@ class MeshController {
         excludePubkeys: [WELCOME_BOT_PUBKEY],
       });
 
-      const queries = this.activeRelays.flatMap((relay) =>
+      const relays = this.hybridRelaySync
+        ? (await this.getOutboxRelays()).read
+        : this.activeRelays;
+
+      const queries = relays.flatMap((relay) =>
         filters.map((filter) => this.queryRelayOnce(relay, filter))
       );
       const settled = await Promise.allSettled(queries);
@@ -461,7 +656,13 @@ class MeshController {
       for (const item of settled) {
         if (item.status !== 'fulfilled') continue;
         for (const ev of item.value) {
-          if (ev && typeof ev.id === 'string' && !deduped.has(ev.id)) {
+          if (
+            ev &&
+            typeof ev.id === 'string' &&
+            ev.kind !== 10000 &&
+            ev.pubkey !== WELCOME_BOT_PUBKEY &&
+            !deduped.has(ev.id)
+          ) {
             deduped.set(ev.id, ev);
           }
         }
@@ -972,6 +1173,9 @@ class MeshController {
     );
     if (this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
       this.joinShard(getAuthorShard(targetPubkey));
+      if (this.hybridRelaySync) {
+        void this.relayStream.updateFilters(() => this.buildLiveStreamFilters());
+      }
       this.emitStatus();
     }
   }
@@ -1005,6 +1209,9 @@ class MeshController {
     if (!alreadyFollowing && this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
       this.joinShard(getAuthorShard(targetPubkey));
       this.emitStatus();
+    }
+    if (this.isLeader && this.hybridRelaySync && targetPubkey !== WELCOME_BOT_PUBKEY) {
+      void this.relayStream.updateFilters(() => this.buildLiveStreamFilters());
     }
 
     return !alreadyFollowing;
@@ -1047,6 +1254,9 @@ class MeshController {
 
     if (claimed && this.isLeader && botPubkey !== WELCOME_BOT_PUBKEY) {
       void this.joinWotShards();
+      if (this.hybridRelaySync) {
+        void this.relayStream.updateFilters(() => this.buildLiveStreamFilters());
+      }
       this.emitStatus();
     }
   }
@@ -1059,6 +1269,22 @@ class MeshController {
   ): Promise<NostrEvent> {
     const template = buildReportTemplate(targetPubkey, category, targetEventId);
     return this.signAndBroadcast(template, identity);
+  }
+
+  /**
+   * Signs and broadcasts a NIP-65 (`kind: 10002`) relay list metadata event
+   * containing valid `wss://` relays.
+   */
+  public async publishRelayList(
+    relays: string[],
+    identity: ActiveIdentity
+  ): Promise<NostrEvent> {
+    const template = buildNip65EventTemplate(relays);
+    const signed = await this.signAndBroadcast(template, identity);
+    if (this.isLeader && this.hybridRelaySync) {
+      void this.startRelayStream();
+    }
+    return signed;
   }
 
   /**
