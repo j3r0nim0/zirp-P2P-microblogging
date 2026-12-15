@@ -17,7 +17,7 @@ import { formatHandle, shortKey } from '../lib/handles';
 import { assessPubkey, type TrustAssessment } from '../lib/heuristics';
 import type { ActiveIdentity } from '../lib/keystore';
 import { mesh } from '../lib/mesh';
-import { addToLocalBlacklist, muteAllBotsByOperator } from '../lib/moderation';
+import { addToLocalBlacklist, isEventMuted, muteAllBotsByOperator } from '../lib/moderation';
 import { WELCOME_BOT_PUBKEY } from '../lib/welcomeBot';
 import type { ProfileMetadata, ReportCategory, StoredEvent } from '../types/nostr';
 
@@ -84,13 +84,12 @@ export function PostCard({
         db.follows.where('hop').equals(2).toArray(),
       ]);
 
-      const blockedKeys = new Set(blacklist.map((b) => b.key));
       const oneHopSet = new Set(myFollows.map((f) => f.target));
       const twoHopSet = new Set(twoHop.map((f) => f.target));
       const visible: StoredEvent[] = [];
 
       for (const reply of rawReplies) {
-        if (blockedKeys.has(reply.pubkey) || blockedKeys.has(reply.id)) continue;
+        if (isEventMuted(reply, blacklist)) continue;
         const isSelf = reply.pubkey === identity?.pubkey;
         const isFollowed = isSelf || oneHopSet.has(reply.pubkey);
         if (!isFollowed && !twoHopSet.has(reply.pubkey)) continue;
@@ -162,8 +161,8 @@ export function PostCard({
   }
 
   async function handleMuteOperatorBots() {
-    if (!identity || !profile?.operator) return;
-    await muteAllBotsByOperator(profile.operator);
+    if (!identity || !trust?.verifiedOperator) return;
+    await muteAllBotsByOperator(trust.verifiedOperator);
     await mesh.syncMuteList(identity);
   }
 
@@ -347,7 +346,7 @@ export function PostCard({
               <span>Mute</span>
             </button>
 
-            {profile?.bot && profile.operator && (
+            {profile?.bot && trust?.verifiedOperator && (
               <button
                 type="button"
                 onClick={handleMuteOperatorBots}

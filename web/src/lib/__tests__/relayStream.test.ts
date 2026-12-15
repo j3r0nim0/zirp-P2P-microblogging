@@ -4,6 +4,7 @@ import {
   RelayStreamManager,
   buildNip65EventTemplate,
   chunkAuthors,
+  isValidWssUrl,
   parseNip65Relays,
 } from '../relayStream';
 import { validateEventEnvelope } from '../sanitizer';
@@ -68,6 +69,14 @@ describe('relayStream: parseNip65Relays & buildNip65EventTemplate', () => {
     const parsed = parseNip65Relays(ev);
     expect(parsed.read).toEqual(['wss://relay.damus.io', 'wss://nos.lol']);
     expect(parsed.write).toEqual(['wss://relay.damus.io', 'wss://relay.primal.net']);
+
+    // IPv4-mapped IPv6, CGNAT, 0.0.0.0/8, and trailing-dot localhost must all be rejected
+    expect(isValidWssUrl('wss://[::ffff:127.0.0.1]:8787')).toBeNull();
+    expect(isValidWssUrl('wss://[::ffff:169.254.169.254]/ws')).toBeNull();
+    expect(isValidWssUrl('wss://100.64.0.1/ws')).toBeNull();
+    expect(isValidWssUrl('wss://100.100.100.100/ws')).toBeNull();
+    expect(isValidWssUrl('wss://0.1.2.3/ws')).toBeNull();
+    expect(isValidWssUrl('wss://localhost.:8787')).toBeNull();
   });
 
   it('returns empty lists for non-10002 events', () => {
@@ -326,5 +335,33 @@ describe('relayStream: RelayStreamManager', () => {
     vi.advanceTimersByTime(60_000);
     expect(MockWebSocket.instances).toHaveLength(5);
     expect(manager.isActive()).toBe(false);
+  });
+
+  it('passes relayUrl to filter resolver so outbox relays receive scoped filters', async () => {
+    const seenUrls: Array<string | undefined> = [];
+    const manager = new RelayStreamManager({ onEvents: () => {} });
+
+    manager.start(['wss://relay.damus.io', 'wss://outbox.example.com'], (relayUrl) => {
+      seenUrls.push(relayUrl);
+      if (relayUrl === 'wss://outbox.example.com') {
+        return [{ kinds: [1], authors: ['aa'.repeat(32)] }];
+      }
+      return [{ kinds: [1], authors: ['bb'.repeat(32), 'cc'.repeat(32)] }];
+    });
+
+    expect(MockWebSocket.instances).toHaveLength(2);
+    MockWebSocket.instances[0].triggerOpen();
+    MockWebSocket.instances[1].triggerOpen();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(seenUrls).toEqual(['wss://relay.damus.io', 'wss://outbox.example.com']);
+    const outboxReq = JSON.parse(MockWebSocket.instances[1].sent[0]) as [
+      string,
+      string,
+      { authors: string[] },
+    ];
+    expect(outboxReq[2].authors).toEqual(['aa'.repeat(32)]);
+    manager.stop();
   });
 });

@@ -4,3 +4,10 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Resource-Policy: same-origin
+
+/tweeter.html
+  Content-Disposition: attachment; filename="tweeter.html"
+  X-Content-Type-Options: nosniff
+  Cache-Control: no-store

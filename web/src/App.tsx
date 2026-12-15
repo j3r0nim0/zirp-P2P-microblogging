@@ -41,7 +41,7 @@ import {
 } from './lib/keystore';
 import { mesh } from './lib/mesh';
 import { isValidMnemonicPhrase } from './lib/mnemonic';
-import { addToLocalBlacklist, removeFromLocalBlacklist } from './lib/moderation';
+import { addToLocalBlacklist, isEventMuted, removeFromLocalBlacklist } from './lib/moderation';
 import { MAX_POST_CHARS, sanitizePostText } from './lib/sanitizer';
 import { seedWelcomeBotIfFirstRun, WELCOME_BOT_PUBKEY } from './lib/welcomeBot';
 import { DEFAULT_SETTINGS, type MeshStatus, type ProfileMetadata } from './types/nostr';
@@ -90,6 +90,7 @@ export default function App() {
   const profileTriggerRef = useRef<HTMLButtonElement>(null);
   const qrTriggerRef = useRef<HTMLButtonElement>(null);
   const clipboardTimerRef = useRef<number | null>(null);
+  const secretCopiedInSessionRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -135,14 +136,16 @@ export default function App() {
   // Offline-first reactive timeline with pre-mount quarantine filtering (no DOM flash)
   const posts = useLiveQuery(
     async () => {
-      const [rows, twoHopEdges] = await Promise.all([
+      const [rows, twoHopEdges, blacklist] = await Promise.all([
         db.events.orderBy('created_at').reverse().limit(250).toArray(),
         db.follows.where('hop').equals(2).toArray(),
+        db.blacklist.toArray(),
       ]);
       const twoHopSet = new Set(twoHopEdges.map((e) => e.target));
 
       const candidates = rows.filter((r) => {
         if (r.kind !== 1 || r.reply_to) return false;
+        if (isEventMuted(r, blacklist)) return false;
         const isFollowed = followedSet.has(r.pubkey) || r.pubkey === identity?.pubkey;
         const inWot = isFollowed || twoHopSet.has(r.pubkey);
         if (!inWot) return false;
@@ -196,7 +199,19 @@ export default function App() {
       }
     });
     mesh.start();
-    return mesh.onStatus(setMeshStatus);
+    const unsubStatus = mesh.onStatus(setMeshStatus);
+    const unsubPurged = mesh.onPurged(() => {
+      setExportedNsec(null);
+      setExportedMnemonic(null);
+      setIdentity(null);
+      setShowKeyModal(false);
+      setPurgeStep(0);
+      setDevicePurged(true);
+    });
+    return () => {
+      unsubStatus();
+      unsubPurged();
+    };
   }, []);
 
   // Join prioritized deterministic shards for followed authors (capped by overlay)
@@ -213,6 +228,14 @@ export default function App() {
   }, [showKeyModal, identity, profilesMap]);
 
   function closeKeyModal() {
+    if (secretCopiedInSessionRef.current) {
+      if (clipboardTimerRef.current !== null) {
+        clearTimeout(clipboardTimerRef.current);
+        clipboardTimerRef.current = null;
+      }
+      secretCopiedInSessionRef.current = false;
+      void navigator.clipboard.writeText('').catch(() => {});
+    }
     setShowKeyModal(false);
     setExportedNsec(null);
     setExportedMnemonic(null);
@@ -363,11 +386,13 @@ export default function App() {
   }
 
   function scheduleClipboardWipe() {
+    secretCopiedInSessionRef.current = true;
     if (clipboardTimerRef.current !== null) {
       clearTimeout(clipboardTimerRef.current);
     }
     clipboardTimerRef.current = window.setTimeout(() => {
       clipboardTimerRef.current = null;
+      secretCopiedInSessionRef.current = false;
       void navigator.clipboard.writeText('').catch(() => {});
     }, 45_000);
   }
@@ -441,6 +466,12 @@ export default function App() {
   }
 
   async function handleConfirmPurge() {
+    if (clipboardTimerRef.current !== null) {
+      clearTimeout(clipboardTimerRef.current);
+      clipboardTimerRef.current = null;
+    }
+    secretCopiedInSessionRef.current = false;
+    await mesh.shutdownForPurge();
     await purgeLocalKeyAndData();
     setExportedNsec(null);
     setExportedMnemonic(null);

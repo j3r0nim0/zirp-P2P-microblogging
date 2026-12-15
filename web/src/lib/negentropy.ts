@@ -92,6 +92,28 @@ export function buildRanges(
 }
 
 /**
+ * Verifies that incoming Negentropy ranges are strictly sorted and non-overlapping
+ * so peers cannot trigger repeated full-window Dexie scans or duplicate ID emissions.
+ */
+export function areRangesDisjointAndSorted(ranges: NegentropyRange[]): boolean {
+  for (let i = 1; i < ranges.length; i++) {
+    const prev = ranges[i - 1];
+    const curr = ranges[i];
+    if (prev.maxTime < curr.minTime) continue;
+    if (
+      prev.maxTime === curr.minTime &&
+      prev.maxId &&
+      curr.minId &&
+      prev.maxId < curr.minId
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
  * Compares remote ranges against local items, capping emitted sub-ranges and IDs
  * to prevent amplification and range-cap mismatch.
  */
@@ -103,6 +125,7 @@ export function diffRanges(
 ): { subRanges: NegentropyRange[]; localIdsToSend: string[] } {
   const subRanges: NegentropyRange[] = [];
   const localIdsToSend: string[] = [];
+  const emittedIdSet = new Set<string>();
 
   for (const remote of remoteRanges) {
     const localSlice = localItems.filter((it) => inBounds(it, remote)).sort(compareItems);
@@ -115,6 +138,8 @@ export function diffRanges(
     if (localSlice.length <= MAX_LEAF_ITEMS && remote.count <= MAX_LEAF_ITEMS) {
       for (const item of localSlice) {
         if (localIdsToSend.length >= maxIds) break;
+        if (emittedIdSet.has(item.id)) continue;
+        emittedIdSet.add(item.id);
         localIdsToSend.push(item.id);
       }
     } else if (subRanges.length < maxSubRanges) {
