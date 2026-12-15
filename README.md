@@ -6,8 +6,8 @@ A serverless, browser-first, strictly text-only microblogging network built on N
 
 ### Phase 1 — Local-First SPA & Cryptographic Identity (`web/`)
 - **Client Stack:** React, TypeScript, Tailwind CSS, and Vite backed by `IndexedDB` (`Dexie`) with all-kind LRU eviction (`runLruEviction`).
-- **Worker Key Isolation:** Local `secp256k1` signing and NIP-44 mute-list encryption/decryption run inside `web/src/worker/crypto.worker.ts`, keeping raw key bytes off the main UI thread (with optional NIP-07 `window.nostr` support and 20-second auto-hide on revealed `nsec`).
-- **Hardening & Sanitization:** Strict `<meta>` CSP (`form-action 'none'`) paired with HTTP security headers in `web/public/_headers` (`frame-ancestors 'none'`, `X-Frame-Options: DENY`). `web/src/lib/sanitizer.ts` enforces a 4,096-byte pre-NFKC cap, NFKC normalization, Unicode control/bidi rejection, and strict link/IPv4/domain blocking.
+- **Worker Key Isolation:** Local `secp256k1` signing and NIP-44 mute-list encryption/decryption run inside `web/src/worker/crypto.worker.ts`, keeping raw key bytes off the main UI thread (with optional NIP-07 `window.nostr` support, 20-second auto-hide on revealed `nsec`, and a Project Tweeter-specific domain-separated 12-word BIP-39 recovery phrase—export `nsec` separately for third-party Nostr apps).
+- **Hardening & Sanitization:** Strict `<meta>` CSP (`form-action 'none'`) paired with HTTP security headers in `web/public/_headers` (`frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`). `web/src/lib/sanitizer.ts` enforces a 4,096-byte pre-NFKC cap, NFKC normalization, Unicode control/bidi rejection, and strict link/IPv4/IPv6/domain blocking.
 
 ### Phase 2 — Sharded WebRTC Mesh & Negentropy Sync (`web/src/lib/mesh.ts`, `web/src/lib/negentropy.ts`)
 - **P2P Gossip:** Browser peers exchange signed NIP-01 events over sharded `trystero/nostr` WebRTC DataChannels with `navigator.locks` + `BroadcastChannel` (`eventId`-only) single-leader tab coordination.
@@ -61,6 +61,12 @@ cd seed-node
 cargo test
 ```
 
+### Seed Node Token & Peer Separation (`seed-node/`)
+
+* `SEED_API_TOKEN` (minimum 16 characters, 32+ recommended) authorizes localhost-only admin/signing routes (`/post`, `/follow`, `/profile`, `/label`, `/info`, `/events`, `/follows`, `/`).
+* `SEED_WS_READ_TOKEN` (optional, minimum 16 characters) + `SEED_PUBLIC_WS_HOST` expose read-only `GET /ws` gossip over a reverse proxy without accepting the admin `SEED_API_TOKEN` on public hosts.
+* `SEED_PEERS` supports per-peer tokens via `wss://peer.example.com/ws|peer_token` so one secret is never shared across multiple remote operators.
+
 ### Docker Compose
 
 ```bash
@@ -93,8 +99,8 @@ curl -sS -X POST http://127.0.0.1:8787/post \
   -H "Content-Type: application/json" \
   -d '{"content":"Hello from the Project Tweeter hybrid seed node!"}'
 
-# Or use the zero-dependency Python bot client
-export SEED_API_TOKEN="dev-local-token"
+# Or use the zero-dependency Python bot client (minimum 16-char token)
+export SEED_API_TOKEN="dev-local-token-123456"
 python3 seed-node/examples/post_bot.py "Pure text market pulse: calm session."
 echo "Piped cron update" | python3 seed-node/examples/post_bot.py --stdin
 python3 seed-node/examples/post_bot.py --events

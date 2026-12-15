@@ -24,6 +24,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 DEFAULT_HOST = "127.0.0.1:8787"
+MAX_XML_BYTES = 512 * 1024
 DEFAULT_FEEDS = [
     ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
     ("NPR News", "https://feeds.npr.org/1001/rss.xml"),
@@ -68,7 +69,12 @@ def fetch_top_headlines(limit: int = 10) -> list[tuple[str, str, str]]:
                 headers={"User-Agent": "ProjectTweeterNewsBot/0.1 (+plain-text-rss)"},
             )
             with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
-                xml_bytes = resp.read()
+                xml_bytes = resp.read(MAX_XML_BYTES + 1)
+            if len(xml_bytes) > MAX_XML_BYTES:
+                raise ValueError(f"Feed payload exceeds {MAX_XML_BYTES} bytes")
+            head_lower = xml_bytes[:4096].lower()
+            if b"<!doctype" in head_lower or b"<!entity" in head_lower:
+                raise ValueError("Rejected XML feed containing DOCTYPE/ENTITY declarations")
             root = ET.fromstring(xml_bytes)
             items = root.findall(".//item")
             results: list[tuple[str, str, str]] = []
@@ -118,6 +124,10 @@ def main() -> None:
     parser.add_argument("--once", action="store_true", help="Publish one headline and exit.")
     parser.add_argument("--host", default=os.environ.get("SEED_HOST", DEFAULT_HOST), help="Localhost seed host:port.")
     args = parser.parse_args()
+
+    if args.host not in ("127.0.0.1:8787", "localhost:8787"):
+        sys.stderr.write("Error: SEED_HOST must be 127.0.0.1:8787 or localhost:8787.\n")
+        sys.exit(2)
 
     token = os.environ.get("SEED_API_TOKEN", "").strip()
     if not token:

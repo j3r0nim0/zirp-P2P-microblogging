@@ -33,9 +33,13 @@ const FORBIDDEN_LINK_PATTERNS: RegExp[] = [
   /(?:^|[^A-Za-z0-9])(?:magnet|ipfs|ipns|ftp|ftps|ws|wss|file|data|javascript|vbscript|mailto|tel):/i,
   /(?:^|[^A-Za-z0-9])www\./i,
   /\.onion(?:$|[^A-Za-z0-9])/i,
-  /(?:\[dot\]|\(dot\)|\{dot\}|[ \t]+dot[ \t]+)/i,
+  /(?:\[\s*(?:dot|\.)\s*\]|\(\s*(?:dot|\.)\s*\)|\{\s*(?:dot|\.)\s*\}|[ \t]+dot[ \t]+)/i,
+  /(?:^|[^A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?[\u{3002}\u{FE52}](?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,32})(?:$|[^A-Za-z0-9])/iu,
   // Bare IPv4 address literals
   /(?:^|[^0-9])(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(?:$|[^0-9])/,
+  // Bracketed and bare IPv6 literals
+  /\[[0-9A-Fa-f:]*:[0-9A-Fa-f:]*\]/,
+  /(?:^|[^0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})(?:$|[^0-9A-Fa-f:])/,
   // General domain.tld & punycode (xn--) matching
   /(?:^|[^A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.(?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,32})(?:$|[^A-Za-z0-9])/i,
 ];
@@ -147,8 +151,8 @@ export function validateEventEnvelope(
       return { ok: false, reason: 'Malformed tag entry' };
     }
     for (const part of tag) {
-      if (typeof part !== 'string' || part.length > 128) {
-        return { ok: false, reason: 'Tag element invalid or too long' };
+      if (typeof part !== 'string' || Array.from(part).length > 128 || hasForbiddenControlChars(part)) {
+        return { ok: false, reason: 'Tag element invalid, forbidden chars, or too long' };
       }
     }
   }
@@ -173,22 +177,40 @@ export function validateEventEnvelope(
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         return { ok: false, reason: 'kind 0 content must be a JSON object' };
       }
-      if (typeof parsed.name === 'string' && parsed.name.trim().length > 0) {
-        const res = sanitizePostText(parsed.name);
-        if (!res.ok) return { ok: false, reason: `Invalid profile name: ${res.reason}` };
-      }
-      if (typeof parsed.about === 'string' && parsed.about.trim().length > 0) {
-        const res = sanitizePostText(parsed.about);
-        if (!res.ok) return { ok: false, reason: `Invalid profile bio: ${res.reason}` };
-      }
-      if (
-        parsed.operator !== undefined &&
-        (typeof parsed.operator !== 'string' || !/^[0-9a-f]{64}$/.test(parsed.operator))
-      ) {
-        return { ok: false, reason: 'Invalid operator pubkey in kind 0' };
+      const allowedKeys = new Set(['name', 'display_name', 'about', 'bot', 'operator']);
+      for (const [key, val] of Object.entries(parsed)) {
+        if (!allowedKeys.has(key)) {
+          return { ok: false, reason: `Unsupported kind 0 field: ${key}` };
+        }
+        if (key === 'name' || key === 'display_name' || key === 'about') {
+          if (typeof val !== 'string') {
+            return { ok: false, reason: `Invalid ${key} type in kind 0` };
+          }
+          if (val.trim().length > 0) {
+            const res = sanitizePostText(val);
+            if (!res.ok) return { ok: false, reason: `Invalid profile ${key}: ${res.reason}` };
+          }
+        } else if (key === 'bot') {
+          if (typeof val !== 'boolean') {
+            return { ok: false, reason: 'Invalid bot flag in kind 0' };
+          }
+        } else if (key === 'operator') {
+          if (typeof val !== 'string' || !/^[0-9a-f]{64}$/.test(val)) {
+            return { ok: false, reason: 'Invalid operator pubkey in kind 0' };
+          }
+        }
       }
     } catch {
       return { ok: false, reason: 'Malformed kind 0 JSON' };
+    }
+  }
+
+  if (event.kind === 6) {
+    const hasValidETag = event.tags.some(
+      (t) => t[0] === 'e' && typeof t[1] === 'string' && /^[0-9a-f]{64}$/.test(t[1])
+    );
+    if (!hasValidETag) {
+      return { ok: false, reason: 'kind 6 repost missing valid e tag' };
     }
   }
 

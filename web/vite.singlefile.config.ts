@@ -23,7 +23,8 @@ function inlineSingleFileWorkerAndCsp(): Plugin {
       const workerFile = fs.readdirSync(outDir).find((f) => /^crypto\.worker-.*\.js$/.test(f));
       if (workerFile) {
         const workerCode = fs.readFileSync(path.join(outDir, workerFile), 'utf8');
-        const workerBlobExpr = `URL.createObjectURL(new Blob([${JSON.stringify(workerCode)}],{type:"application/javascript"}))`;
+        const safeWorkerJson = JSON.stringify(workerCode).replace(/</g, '\\u003c');
+        const workerBlobExpr = `URL.createObjectURL(new Blob([${safeWorkerJson}],{type:"application/javascript"}))`;
         html = html.replace(
           /new Worker\(new URL\(""\+new URL\("crypto\.worker-[^"]+\.js",import\.meta\.url\)\.href,import\.meta\.url\)/g,
           () => `new Worker(${workerBlobExpr}`

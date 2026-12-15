@@ -6,7 +6,7 @@ export const DEFAULT_MAX_BACKOFF_MS = 60_000;
 
 export type RelayFiltersInput =
   | Record<string, unknown>[]
-  | (() => Record<string, unknown>[] | Promise<Record<string, unknown>[]>);
+  | ((relayUrl?: string) => Record<string, unknown>[] | Promise<Record<string, unknown>[]>);
 
 export interface RelayStreamOptions {
   onEvents: (events: NostrEvent[]) => void | Promise<void>;
@@ -28,7 +28,7 @@ const WS_OPEN = typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'n
 const TEXT_ENCODER = new TextEncoder();
 
 function isPrivateOrLocalHost(rawHost: string): boolean {
-  const host = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
+  const host = rawHost.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
   if (
     host === 'localhost' ||
     host === '0.0.0.0' ||
@@ -39,7 +39,14 @@ function isPrivateOrLocalHost(rawHost: string): boolean {
   ) {
     return true;
   }
-  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) {
+  if (
+    /^0\./.test(host) ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
+  ) {
     return true;
   }
   const m172 = /^172\.(\d{1,3})\./.exec(host);
@@ -47,7 +54,13 @@ function isPrivateOrLocalHost(rawHost: string): boolean {
     const second = Number(m172[1]);
     if (second >= 16 && second <= 31) return true;
   }
-  if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(host) || /^fe80:/i.test(host)) {
+  if (
+    /^(?:fc|fd)[0-9a-f]{2}:/i.test(host) ||
+    /^fe80:/i.test(host) ||
+    /^::ffff:/i.test(host) ||
+    /^(?:0{1,4}:){5}ffff:/i.test(host) ||
+    /^(?:0{1,4}:){7}0{0,3}[01]$/i.test(host)
+  ) {
     return true;
   }
   return false;
@@ -218,12 +231,14 @@ export class RelayStreamManager {
     if (this.stopped) return;
 
     const gen = this.generation;
-    const resolved = await this.resolveFilters();
-    if (this.stopped || gen !== this.generation || resolved.length === 0) return;
+    if (this.stopped) return;
 
     for (const state of this.connections.values()) {
       const ws = state.ws;
       if (!ws || ws.readyState !== WS_OPEN) continue;
+
+      const resolved = await this.resolveFilters(state.url);
+      if (this.stopped || gen !== this.generation || resolved.length === 0) continue;
 
       const oldSubId = state.subId;
       state.subId = makeSubId();
@@ -270,10 +285,10 @@ export class RelayStreamManager {
     this.connections.clear();
   }
 
-  private async resolveFilters(): Promise<Record<string, unknown>[]> {
+  private async resolveFilters(relayUrl?: string): Promise<Record<string, unknown>[]> {
     try {
       const result =
-        typeof this.filtersInput === 'function' ? await this.filtersInput() : this.filtersInput;
+        typeof this.filtersInput === 'function' ? await this.filtersInput(relayUrl) : this.filtersInput;
       return Array.isArray(result) ? result : [];
     } catch {
       return [];
@@ -310,7 +325,7 @@ export class RelayStreamManager {
     ws.onopen = () => {
       void (async () => {
         if (this.stopped || state.generation !== this.generation || state.ws !== ws) return;
-        const filters = await this.resolveFilters();
+        const filters = await this.resolveFilters(state.url);
         if (this.stopped || state.generation !== this.generation || state.ws !== ws) return;
         if (filters.length === 0) return;
 

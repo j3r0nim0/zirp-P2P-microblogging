@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { sanitizePostText, validateEventEnvelope } from '../sanitizer';
 import { countLeadingZeroBits, mineNip13Nonce } from '../pow';
-import { computeFingerprint, buildRanges, diffRanges } from '../negentropy';
+import { computeFingerprint, buildRanges, diffRanges, areRangesDisjointAndSorted } from '../negentropy';
+import { isEventMuted } from '../moderation';
 import {
   APAC_BACKUP_ICE_SERVERS_TEXT,
   DEFAULT_ICE_SERVERS,
@@ -68,6 +69,13 @@ describe('sanitizer: sanitizePostText', () => {
     expect(sanitizePostText('Go to example[dot]com').ok).toBe(false);
     expect(sanitizePostText('Server at 192.168.1.1 is live').ok).toBe(false);
     expect(sanitizePostText('Check example.com for details').ok).toBe(false);
+    expect(sanitizePostText('Go to evil[.]com').ok).toBe(false);
+    expect(sanitizePostText('Go to evil(.)com').ok).toBe(false);
+    expect(sanitizePostText('Go to evil。com').ok).toBe(false);
+    expect(sanitizePostText('Ping [2606:4700:4700::1111] now').ok).toBe(false);
+    expect(sanitizePostText('Ping 2001:db8::1 now').ok).toBe(false);
+    expect(sanitizePostText('tab\thidden').ok).toBe(false);
+    expect(sanitizePostText('math\u{2061}hidden').ok).toBe(false);
   });
 });
 
@@ -110,6 +118,31 @@ describe('sanitizer: validateEventEnvelope', () => {
       validateEventEnvelope(createValidEnvelope({ kind: 0, content: '{malformed json' })).ok
     ).toBe(false);
     expect(validateEventEnvelope(createValidEnvelope({ kind: 0, content: '[]' })).ok).toBe(false);
+    expect(
+      validateEventEnvelope(
+        createValidEnvelope({
+          kind: 0,
+          content: JSON.stringify({ name: 'alice', url: 'https://evil.example' }),
+        })
+      ).ok
+    ).toBe(false);
+    expect(
+      validateEventEnvelope(
+        createValidEnvelope({
+          kind: 6,
+          tags: [['p', 'b'.repeat(64)]],
+          content: '',
+        })
+      ).ok
+    ).toBe(false);
+    expect(
+      validateEventEnvelope(
+        createValidEnvelope({
+          kind: 1,
+          tags: [['t', 'bad\u202Etag']],
+        })
+      ).ok
+    ).toBe(false);
   });
 });
 
@@ -172,6 +205,63 @@ describe('negentropy: computeFingerprint, buildRanges & diffRanges', () => {
 
     const diff = diffRanges(localItems, remoteRanges);
     expect(diff.localIdsToSend).toContain(e2.id);
+  });
+
+  it('validates disjoint sorted ranges and deduplicates emitted localIdsToSend', () => {
+    const now = Math.floor(Date.now() / 1000);
+    expect(
+      areRangesDisjointAndSorted([
+        { minTime: now - 200, maxTime: now - 100, fingerprint: '00'.repeat(16), count: 1 },
+        { minTime: now - 99, maxTime: now, fingerprint: '00'.repeat(16), count: 1 },
+      ])
+    ).toBe(true);
+    expect(
+      areRangesDisjointAndSorted([
+        { minTime: now - 200, maxTime: now - 100, fingerprint: '00'.repeat(16), count: 1 },
+        { minTime: now - 150, maxTime: now, fingerprint: '00'.repeat(16), count: 1 },
+      ])
+    ).toBe(false);
+
+    const diff = diffRanges(
+      [{ id: idA, created_at: now - 100 }],
+      [
+        { minTime: now - 200, maxTime: now, fingerprint: 'ff'.repeat(16), count: 1 },
+        { minTime: now - 200, maxTime: now, fingerprint: 'ee'.repeat(16), count: 1 },
+      ]
+    );
+    expect(diff.localIdsToSend).toEqual([idA]);
+  });
+});
+
+describe('moderation: isEventMuted', () => {
+  it('filters muted pubkeys, event IDs, reply parents, and case-insensitive keywords', () => {
+    const entries = [
+      { key: '11'.repeat(32), type: 'pubkey' as const, added_at: 1 },
+      { key: '22'.repeat(32), type: 'event' as const, added_at: 1 },
+      { key: 'spamword', type: 'word' as const, added_at: 1 },
+    ];
+
+    expect(
+      isEventMuted({ id: 'aa'.repeat(32), pubkey: '11'.repeat(32), content: 'ok' }, entries)
+    ).toBe(true);
+    expect(
+      isEventMuted({ id: '22'.repeat(32), pubkey: '33'.repeat(32), content: 'ok' }, entries)
+    ).toBe(true);
+    expect(
+      isEventMuted(
+        { id: 'aa'.repeat(32), pubkey: '33'.repeat(32), content: 'ok', reply_to: '22'.repeat(32) },
+        entries
+      )
+    ).toBe(true);
+    expect(
+      isEventMuted(
+        { id: 'aa'.repeat(32), pubkey: '33'.repeat(32), content: 'Buy SPAMWORD now' },
+        entries
+      )
+    ).toBe(true);
+    expect(
+      isEventMuted({ id: 'aa'.repeat(32), pubkey: '33'.repeat(32), content: 'Hello friends' }, entries)
+    ).toBe(false);
   });
 });
 

@@ -2,7 +2,7 @@ import { joinRoom, scale, type DataPayload, type Room } from 'trystero';
 import { db, getSettings, runLruEviction } from './db';
 import type { ActiveIdentity } from './keystore';
 import { buildReportTemplate } from './moderation';
-import { buildRanges, diffRanges } from './negentropy';
+import { buildRanges, diffRanges, areRangesDisjointAndSorted } from './negentropy';
 import { sanitizePostText } from './sanitizer';
 import {
   GOSSIP_FANOUT,
@@ -17,6 +17,7 @@ import {
 import {
   RelayStreamManager,
   buildNip65EventTemplate,
+  chunkAuthors,
   isValidWssUrl,
   parseNip65Relays,
 } from './relayStream';
@@ -57,7 +58,7 @@ type StatusListener = (status: MeshStatus) => void;
 
 // Broadcast only eventId across tabs so the leader reads verified events from IndexedDB
 interface TabBroadcast {
-  type: 'PUBLISH_EVENT_ID' | 'STATUS_UPDATE';
+  type: 'PUBLISH_EVENT_ID' | 'STATUS_UPDATE' | 'DEVICE_PURGED';
   eventId?: string;
   status?: MeshStatus;
 }
@@ -82,7 +83,9 @@ class MeshController {
   private globalEgressWindow = { windowStart: Date.now(), count: 0 };
   private isLeader = false;
   private statusListeners = new Set<StatusListener>();
+  private purgeListeners = new Set<() => void>();
   private started = false;
+  private purged = false;
   private myPubkey?: string;
   private activeRelays: string[] = DEFAULT_NOSTR_RELAYS;
   private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
@@ -94,6 +97,8 @@ class MeshController {
   private streamFlushTimer: number | null = null;
   private streamFlushing = false;
   private streamRestartTimer: number | null = null;
+  private relaySyncTimer: number | null = null;
+  private evictionInterval: number | null = null;
 
   constructor() {
     this.relayStream = new RelayStreamManager({
@@ -125,6 +130,14 @@ class MeshController {
     this.channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
     this.channel.onmessage = async (ev: MessageEvent<TabBroadcast>) => {
       const data = ev.data;
+      if (this.purged) return;
+      if (data.type === 'DEVICE_PURGED') {
+        await this.teardownLocalRuntime(false);
+        for (const listener of this.purgeListeners) {
+          listener();
+        }
+        return;
+      }
       if (data.type === 'PUBLISH_EVENT_ID' && data.eventId && this.isLeader) {
         // Load verified event from IndexedDB — never trust raw BroadcastChannel payloads
         const stored = await db.events.get(data.eventId);
@@ -138,6 +151,70 @@ class MeshController {
         this.emitStatus(data.status);
       }
     };
+  }
+
+  public onPurged(listener: () => void): () => void {
+    this.purgeListeners.add(listener);
+    return () => this.purgeListeners.delete(listener);
+  }
+
+  private async teardownLocalRuntime(broadcastPurge: boolean): Promise<void> {
+    if (this.purged) return;
+    this.purged = true;
+    this.isLeader = false;
+    this.hybridRelaySync = false;
+
+    if (this.relaySyncTimer !== null) {
+      clearTimeout(this.relaySyncTimer);
+      this.relaySyncTimer = null;
+    }
+    if (this.evictionInterval !== null) {
+      clearInterval(this.evictionInterval);
+      this.evictionInterval = null;
+    }
+    this.stopRelayStream();
+
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('Device purged'));
+      this.pending.delete(id);
+    }
+
+    const activeRooms = Array.from(this.rooms.values());
+    this.rooms.clear();
+    this.shardPeers.clear();
+    this.sendBatchMap.clear();
+    this.sendNegMap.clear();
+    this.peers.clear();
+    await Promise.allSettled(activeRooms.map((room) => room.leave()));
+
+    try {
+      this.worker.terminate();
+    } catch {
+      // Ignore worker termination errors
+    }
+
+    if (broadcastPurge) {
+      try {
+        this.channel.postMessage({ type: 'DEVICE_PURGED' } satisfies TabBroadcast);
+      } catch {
+        // Ignore broadcast errors
+      }
+    }
+    try {
+      this.channel.close();
+    } catch {
+      // Ignore channel close errors
+    }
+    try {
+      db.close();
+    } catch {
+      // Ignore DB close errors
+    }
+  }
+
+  public async shutdownForPurge(): Promise<void> {
+    await this.teardownLocalRuntime(true);
   }
 
   public setMyPubkey(pubkey: string) {
@@ -284,14 +361,18 @@ class MeshController {
     }
 
     const scheduleRelaySync = () => {
+      if (this.purged) return;
       const delay = 60_000 + Math.floor(Math.random() * 25_000);
-      window.setTimeout(() => {
+      this.relaySyncTimer = window.setTimeout(() => {
+        this.relaySyncTimer = null;
+        if (this.purged) return;
         void this.syncBotsFromRelays().finally(scheduleRelaySync);
       }, delay);
     };
     scheduleRelaySync();
 
-    setInterval(() => {
+    this.evictionInterval = window.setInterval(() => {
+      if (this.purged) return;
       void runLruEviction(this.myPubkey);
       // Sweep expired ban and shed cooldown entries
       const t = Date.now();
@@ -408,17 +489,29 @@ class MeshController {
     }
   }
 
-  private async getOutboxRelays(): Promise<{ read: string[]; write: string[] }> {
+  private async getOutboxRelays(): Promise<{
+    read: string[];
+    write: string[];
+    trustedRead: Set<string>;
+    outboxAuthorsByRelay: Map<string, string[]>;
+  }> {
     if (this.mode === 'ws-fallback') {
-      return { read: this.activeRelays, write: this.activeRelays };
+      return {
+        read: this.activeRelays,
+        write: this.activeRelays,
+        trustedRead: new Set(this.activeRelays),
+        outboxAuthorsByRelay: new Map(),
+      };
     }
 
-    const readSet = new Set<string>();
+    const trustedRead = new Set<string>();
     const writeSet = new Set<string>();
+    const outboxAuthors = new Map<string, Set<string>>();
+
     for (const r of this.activeRelays) {
       const valid = isValidWssUrl(r);
       if (valid) {
-        readSet.add(valid);
+        trustedRead.add(valid);
         writeSet.add(valid);
       }
     }
@@ -441,19 +534,26 @@ class MeshController {
         const parsed = parseNip65Relays(ev);
         if (this.myPubkey && ev.pubkey === this.myPubkey) {
           for (const url of parsed.read) {
-            if (readSet.size < MAX_OUTBOX_RELAYS) readSet.add(url);
+            if (trustedRead.size < MAX_OUTBOX_RELAYS) trustedRead.add(url);
           }
           for (const url of parsed.write) {
             if (writeSet.size < MAX_OUTBOX_RELAYS) writeSet.add(url);
           }
         } else if (followTargets.has(ev.pubkey)) {
-          // NIP-65 outbox model: fetch from followed authors' write relays
+          // NIP-65 outbox model: fetch ONLY the advertising author(s) from third-party write relays
           for (const url of parsed.write) {
             followedWriteCounts.set(url, (followedWriteCounts.get(url) ?? 0) + 1);
+            let set = outboxAuthors.get(url);
+            if (!set) {
+              set = new Set<string>();
+              outboxAuthors.set(url, set);
+            }
+            set.add(ev.pubkey);
           }
         }
       }
 
+      const readSet = new Set<string>(trustedRead);
       const rankedFollowRelays = Array.from(followedWriteCounts.entries())
         .sort((a, b) => b[1] - a[1])
         .map(([url]) => url);
@@ -461,18 +561,43 @@ class MeshController {
         if (readSet.size >= MAX_OUTBOX_RELAYS) break;
         readSet.add(url);
       }
-    } catch {
-      // Fallback to activeRelays if IndexedDB lookup fails
-    }
 
-    return {
-      read: Array.from(readSet).slice(0, MAX_OUTBOX_RELAYS),
-      write: Array.from(writeSet).slice(0, MAX_OUTBOX_RELAYS),
-    };
+      const outboxAuthorsByRelay = new Map<string, string[]>();
+      for (const [url, set] of outboxAuthors) {
+        outboxAuthorsByRelay.set(url, Array.from(set));
+      }
+
+      return {
+        read: Array.from(readSet).slice(0, MAX_OUTBOX_RELAYS),
+        write: Array.from(writeSet).slice(0, MAX_OUTBOX_RELAYS),
+        trustedRead,
+        outboxAuthorsByRelay,
+      };
+    } catch {
+      return {
+        read: Array.from(trustedRead).slice(0, MAX_OUTBOX_RELAYS),
+        write: Array.from(writeSet).slice(0, MAX_OUTBOX_RELAYS),
+        trustedRead,
+        outboxAuthorsByRelay: new Map(),
+      };
+    }
   }
 
-  private async buildLiveStreamFilters(): Promise<Record<string, unknown>[]> {
+  private async buildLiveStreamFilters(relayUrl?: string): Promise<Record<string, unknown>[]> {
     const since = Math.floor(Date.now() / 1000) - 300;
+    if (relayUrl && this.hybridRelaySync) {
+      const { trustedRead, outboxAuthorsByRelay } = await this.getOutboxRelays();
+      if (!trustedRead.has(relayUrl)) {
+        const scopedAuthors = outboxAuthorsByRelay.get(relayUrl) ?? [];
+        return chunkAuthors(scopedAuthors, 50).map((authors) => ({
+          kinds: [0, 1, 3, 6, 10002],
+          authors,
+          since,
+          limit: 150,
+        }));
+      }
+    }
+
     const packs = await db.mod_packs.toArray();
     let followedPubkeys: string[] = [];
     if (this.hybridRelaySync && this.myPubkey) {
@@ -494,7 +619,7 @@ class MeshController {
     if (!this.isLeader || !this.hybridRelaySync || this.activeRelays.length === 0) return;
     const { read } = await this.getOutboxRelays();
     if (!this.isLeader || !this.hybridRelaySync || read.length === 0) return;
-    this.relayStream.start(read, () => this.buildLiveStreamFilters());
+    this.relayStream.start(read, (relayUrl) => this.buildLiveStreamFilters(relayUrl));
   }
 
   private stopRelayStream(): void {
@@ -521,7 +646,7 @@ class MeshController {
         const changed =
           read.length !== current.length || read.some((url, idx) => current[idx] !== url);
         if (changed && this.hybridRelaySync) {
-          this.relayStream.start(read, () => this.buildLiveStreamFilters());
+          this.relayStream.start(read, (relayUrl) => this.buildLiveStreamFilters(relayUrl));
         }
       })();
     }, 2000);
@@ -679,13 +804,28 @@ class MeshController {
         excludePubkeys: [WELCOME_BOT_PUBKEY],
       });
 
-      const relays = this.hybridRelaySync
-        ? (await this.getOutboxRelays()).read
-        : this.activeRelays;
-
-      const queries = relays.flatMap((relay) =>
-        filters.map((filter) => this.queryRelayOnce(relay, filter))
-      );
+      let queries: Promise<NostrEvent[]>[];
+      if (this.hybridRelaySync) {
+        const { read, trustedRead, outboxAuthorsByRelay } = await this.getOutboxRelays();
+        queries = read.flatMap((relay) => {
+          if (trustedRead.has(relay)) {
+            return filters.map((filter) => this.queryRelayOnce(relay, filter));
+          }
+          const scopedAuthors = outboxAuthorsByRelay.get(relay) ?? [];
+          return chunkAuthors(scopedAuthors, 50).map((authors) =>
+            this.queryRelayOnce(relay, {
+              kinds: [0, 1, 3, 6, 10002],
+              authors,
+              since,
+              limit: 150,
+            })
+          );
+        });
+      } else {
+        queries = this.activeRelays.flatMap((relay) =>
+          filters.map((filter) => this.queryRelayOnce(relay, filter))
+        );
+      }
       const settled = await Promise.allSettled(queries);
 
       const deduped = new Map<string, NostrEvent>();
@@ -859,6 +999,10 @@ class MeshController {
             r.count >= 0
         );
         if (validRanges.length === 0) return;
+        if (!areRangesDisjointAndSorted(validRanges)) {
+          await this.penalizePeer(peerId, 3);
+          return;
+        }
 
         // Query ONLY the tight [minT, maxT] slice requested (avoids full 7-day table scan)
         const sliceMin = Math.min(...validRanges.map((r) => r.minTime));
@@ -996,6 +1140,10 @@ class MeshController {
     });
 
     if (nextScore <= PEER_BAN_THRESHOLD && bannedUntil) {
+      const nowMs = Date.now();
+      for (const [pid, until] of this.bannedPeers) {
+        if (until <= nowMs) this.bannedPeers.delete(pid);
+      }
       if (this.bannedPeers.size >= MAX_BANNED_MAP_SIZE) {
         const oldest = this.bannedPeers.keys().next().value;
         if (oldest) this.bannedPeers.delete(oldest);
@@ -1008,6 +1156,15 @@ class MeshController {
       this.offeredIdsByPeer.delete(peerId);
       this.closePeerConnection(peerId);
       this.emitStatus();
+    }
+
+    const totalScores = await db.peer_scores.count();
+    if (totalScores > 2000) {
+      const overflow = totalScores - 2000;
+      const stale = await db.peer_scores.orderBy('lastSeen').limit(overflow).primaryKeys();
+      if (stale.length > 0) {
+        await db.peer_scores.bulkDelete(stale);
+      }
     }
   }
 
@@ -1081,14 +1238,34 @@ class MeshController {
     let signed: NostrEvent;
 
     if (identity.mode === 'nip07' && window.nostr) {
-      signed = await window.nostr.signEvent(template);
-      await this.callWorker({
+      let preparedTemplate = template;
+      if (minePowBits > 0) {
+        const powRes = await this.callWorker({
+          type: 'MINE_POW',
+          requestId: crypto.randomUUID(),
+          unsigned: { ...template, pubkey: identity.pubkey },
+          targetBits: minePowBits,
+        });
+        if (powRes.type === 'POW_RESULT') {
+          preparedTemplate = { ...template, tags: powRes.tags };
+        }
+      }
+
+      signed = await window.nostr.signEvent(preparedTemplate);
+      if (!signed || signed.pubkey !== identity.pubkey) {
+        throw new Error('NIP-07 extension signed with an unexpected pubkey');
+      }
+
+      const ingestRes = await this.callWorker({
         type: 'INGEST_EVENTS',
         requestId: crypto.randomUUID(),
         events: [signed],
         peerId: 'local',
         myPubkey: identity.pubkey,
       });
+      if (ingestRes.type !== 'INGEST_RESULT' || ingestRes.accepted.length === 0) {
+        throw new Error('Signed event failed local validation');
+      }
     } else {
       const res = await this.callWorker({
         type: 'SIGN_EVENT',

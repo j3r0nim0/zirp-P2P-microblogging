@@ -42,6 +42,8 @@ const MAX_CACHED_EVENTS: usize = 10_000;
 const MAX_CONCURRENT_WS: usize = 32;
 const MAX_POST_BODY_BYTES: usize = 8 * 1024;
 const MAX_POSTS_PER_MIN: usize = 30;
+const MAX_FOLLOWS: usize = 500;
+const MIN_API_TOKEN_LEN: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NostrEvent {
@@ -121,11 +123,15 @@ pub(crate) struct SeedState {
     pub(crate) pubkey_hex: String,
     pub(crate) npub: String,
     pub(crate) api_token: String,
+    pub(crate) ws_read_token: Option<String>,
+    pub(crate) public_ws_host: Option<String>,
+    pub(crate) min_peer_pow_bits: u8,
     pub(crate) cache: RwLock<VecDeque<NostrEvent>>,
     pub(crate) cache_ids: RwLock<HashSet<String>>,
     pub(crate) follows: RwLock<Vec<(String, Option<String>)>>,
     pub(crate) storage: Arc<SeedStorage>,
     pub(crate) tx: broadcast::Sender<NostrEvent>,
+    pub(crate) relay_tx: broadcast::Sender<NostrEvent>,
     pub(crate) ws_semaphore: Arc<Semaphore>,
     pub(crate) post_timestamps: Mutex<VecDeque<Instant>>,
     pub(crate) listen_port: u16,
@@ -160,9 +166,42 @@ fn encode_npub(pubkey_bytes: &[u8]) -> Result<String, &'static str> {
 }
 
 fn encode_nsec(signing_key: &SigningKey) -> Result<String, &'static str> {
-    let bytes = signing_key.to_bytes();
-    bech32::encode("nsec", bytes.as_slice().to_base32(), Variant::Bech32)
+    let raw: [u8; 32] = signing_key.to_bytes().into();
+    bech32::encode("nsec", raw.as_slice().to_base32(), Variant::Bech32)
         .map_err(|_| "Failed to encode nsec")
+}
+
+fn resolve_api_token(env_val: Option<&str>) -> Result<String, &'static str> {
+    match env_val {
+        None => {
+            let mut bytes = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut bytes);
+            Ok(hex::encode(bytes))
+        }
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.len() < MIN_API_TOKEN_LEN {
+                return Err("SEED_API_TOKEN must be at least 16 non-whitespace characters");
+            }
+            Ok(trimmed.to_string())
+        }
+    }
+}
+
+fn resolve_optional_ws_read_token(env_val: Option<&str>) -> Result<Option<String>, &'static str> {
+    match env_val {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.len() < MIN_API_TOKEN_LEN {
+                return Err("SEED_WS_READ_TOKEN must be at least 16 non-whitespace characters");
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
 }
 
 fn load_or_create_signing_key_from(
@@ -245,23 +284,76 @@ fn validate_local_host(headers: &HeaderMap, port: u16) -> Result<(), (StatusCode
     }
 }
 
-/// Requires `Authorization: Bearer <token>` plus strict localhost Host check.
+/// Requires non-empty `Authorization: Bearer <token>` plus strict localhost Host check.
 fn require_auth(
     headers: &HeaderMap,
     expected_token: &str,
     port: u16,
 ) -> Result<(), (StatusCode, &'static str)> {
     validate_local_host(headers, port)?;
-    let auth = headers
+    if expected_token.trim().is_empty() {
+        return Err((StatusCode::UNAUTHORIZED, "Missing or invalid Bearer token"));
+    }
+    let provided = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    let provided = auth.strip_prefix("Bearer ").unwrap_or("");
-    if constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
+    if !provided.is_empty() && constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
         Ok(())
     } else {
         Err((StatusCode::UNAUTHORIZED, "Missing or invalid Bearer token"))
     }
+}
+
+/// Authorizes `GET /ws`: localhost accepts `ws_read_token` or `api_token`;
+/// configured `SEED_PUBLIC_WS_HOST` accepts ONLY `SEED_WS_READ_TOKEN` (never the admin token).
+fn require_ws_auth(headers: &HeaderMap, state: &SeedState) -> Result<bool, (StatusCode, &'static str)> {
+    let hosts: Vec<&str> = headers
+        .get_all("host")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if hosts.len() != 1 {
+        return Err((StatusCode::BAD_REQUEST, "Exactly one Host header is required"));
+    }
+    let host = hosts[0];
+    let allowed_ip = format!("127.0.0.1:{}", state.listen_port);
+    let allowed_name = format!("localhost:{}", state.listen_port);
+    let is_local = host == allowed_ip || host == allowed_name;
+    let is_public_ws = !is_local && state.public_ws_host.as_deref() == Some(host);
+
+    if !is_local && !is_public_ws {
+        return Err((StatusCode::FORBIDDEN, "Invalid Host header"));
+    }
+
+    let provided = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if provided.is_empty() {
+        return Err((StatusCode::UNAUTHORIZED, "Missing or invalid Bearer token"));
+    }
+
+    if is_local {
+        let matches_admin = !state.api_token.trim().is_empty()
+            && constant_time_eq(provided.as_bytes(), state.api_token.as_bytes());
+        let matches_ws_read = state
+            .ws_read_token
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .is_some_and(|t| constant_time_eq(provided.as_bytes(), t.as_bytes()));
+        if matches_admin || matches_ws_read {
+            return Ok(true);
+        }
+    } else if let Some(ref ws_tok) = state.ws_read_token {
+        if !ws_tok.trim().is_empty() && constant_time_eq(provided.as_bytes(), ws_tok.as_bytes()) {
+            return Ok(false);
+        }
+    }
+
+    Err((StatusCode::UNAUTHORIZED, "Missing or invalid Bearer token"))
 }
 
 pub(crate) fn link_patterns() -> &'static Vec<Regex> {
@@ -269,35 +361,28 @@ pub(crate) fn link_patterns() -> &'static Vec<Regex> {
     PATTERNS.get_or_init(|| {
         vec![
             Regex::new(r"(?i)https?://").unwrap(),
-            Regex::new(r"(?i)\b(?:magnet|ipfs|ipns|ftp|ftps|ws|wss|file|data|javascript|vbscript|mailto|tel):").unwrap(),
-            Regex::new(r"(?i)\bwww\.").unwrap(),
-            Regex::new(r"(?i)\.onion\b").unwrap(),
-            Regex::new(r"(?i)(?:\[dot\]|\(dot\)|\{dot\}|\s+dot\s+)").unwrap(),
-            Regex::new(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b").unwrap(),
-            Regex::new(r"(?i)\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|net|org|io|co|app|dev|xyz|me|gg|tv|ai|uk|de|jp|tw|cn|ru|cc|pro|top|vip|club|shop|info|biz|link|site|online|click|ly|to|sh|so|vc|fm|page|lol)\b").unwrap(),
+            Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:magnet|ipfs|ipns|ftp|ftps|ws|wss|file|data|javascript|vbscript|mailto|tel):").unwrap(),
+            Regex::new(r"(?i)(?:^|[^A-Za-z0-9])www\.").unwrap(),
+            Regex::new(r"(?i)\.onion(?:$|[^A-Za-z0-9])").unwrap(),
+            Regex::new(r"(?i)(?:\[\s*(?:dot|\.)\s*\]|\(\s*(?:dot|\.)\s*\)|\{\s*(?:dot|\.)\s*\}|[ \t]+dot[ \t]+)").unwrap(),
+            Regex::new(r"(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?[\u{3002}\u{FE52}](?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,32})(?:$|[^A-Za-z0-9])").unwrap(),
+            Regex::new(r"(?:^|[^0-9])(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(?:$|[^0-9])").unwrap(),
+            Regex::new(r"\[[0-9A-Fa-f:]*:[0-9A-Fa-f:]*\]").unwrap(),
+            Regex::new(r"(?:^|[^0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})(?:$|[^0-9A-Fa-f:])").unwrap(),
+            Regex::new(r"(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.(?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,32})(?:$|[^A-Za-z0-9])").unwrap(),
         ]
     })
 }
 
+fn forbidden_unicode_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}\u{E0000}-\u{E007F}]").unwrap())
+}
+
 pub(crate) fn has_forbidden_control_chars(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c,
-            '\u{0000}'..='\u{0008}'
-                | '\u{000B}'
-                | '\u{000C}'
-                | '\u{000E}'..='\u{001F}'
-                | '\u{007F}'..='\u{009F}'
-                | '\u{00AD}'
-                | '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-                | '\u{E0000}'..='\u{E007F}'
-        )
-    })
+    forbidden_unicode_re()
+        .find_iter(s)
+        .any(|m| m.as_str() != "\n")
 }
 
 /// Hardened NFKC text sanitizer aligned 1:1 with `web/src/lib/sanitizer.ts` to eliminate parser differentials.
@@ -727,35 +812,86 @@ async fn check_post_rate_limit(state: &SeedState) -> Result<(), (StatusCode, &'s
     Ok(())
 }
 
-pub(crate) async fn cache_and_broadcast(state: &SeedState, event: NostrEvent) -> Json<BotPostResponse> {
+pub(crate) async fn cache_and_broadcast_inner(
+    state: &SeedState,
+    event: NostrEvent,
+    mirror_to_relays: bool,
+) -> (bool, usize) {
     let storage = Arc::clone(&state.storage);
     let ev_for_db = event.clone();
-    match tokio::task::spawn_blocking(move || storage.save_event_capped(&ev_for_db, MAX_CACHED_EVENTS)).await {
-        Ok(Err(err)) => warn!("Failed to persist event {}: {err}", event.id),
-        Err(err) => warn!("SQLite save_event task panicked: {err}"),
-        Ok(Ok(())) => {}
+    let self_pk = state.pubkey_hex.clone();
+    let inserted = match tokio::task::spawn_blocking(move || {
+        storage.save_event_with_rules(&ev_for_db, MAX_CACHED_EVENTS, &self_pk)
+    })
+    .await
+    {
+        Ok(Ok(ins)) => ins,
+        Ok(Err(err)) => {
+            warn!("Failed to persist event {}: {err}", event.id);
+            true
+        }
+        Err(err) => {
+            warn!("SQLite save_event task panicked: {err}");
+            true
+        }
+    };
+
+    if !inserted {
+        let count = state.cache.read().await.len();
+        return (false, count);
     }
 
     let cached_events = {
         let mut cache = state.cache.write().await;
         let mut cache_ids = state.cache_ids.write().await;
-        if cache.len() >= MAX_CACHED_EVENTS {
-            if let Some(evicted) = cache.pop_front() {
-                cache_ids.remove(&evicted.id);
-            }
+        if matches!(event.kind, 0 | 3 | 10002) {
+            cache.retain(|old| {
+                let replace = old.pubkey == event.pubkey && old.kind == event.kind;
+                if replace {
+                    cache_ids.remove(&old.id);
+                }
+                !replace
+            });
         }
-        cache_ids.insert(event.id.clone());
-        cache.push_back(event.clone());
+        if !cache_ids.contains(&event.id) {
+            if cache.len() >= MAX_CACHED_EVENTS {
+                if let Some(idx) = cache.iter().position(|e| e.pubkey != state.pubkey_hex) {
+                    if let Some(evicted) = cache.remove(idx) {
+                        cache_ids.remove(&evicted.id);
+                    }
+                } else if let Some(evicted) = cache.pop_front() {
+                    cache_ids.remove(&evicted.id);
+                }
+            }
+            cache_ids.insert(event.id.clone());
+            cache.push_back(event.clone());
+        }
         cache.len()
     };
 
     let _ = state.tx.send(event.clone());
+    if mirror_to_relays {
+        let _ = state.relay_tx.send(event);
+    }
 
+    (true, cached_events)
+}
+
+pub(crate) async fn cache_and_broadcast_local(
+    state: &SeedState,
+    event: NostrEvent,
+) -> Json<BotPostResponse> {
+    let (_, cached_events) = cache_and_broadcast_inner(state, event.clone(), true).await;
     Json(BotPostResponse {
         accepted: true,
         event,
         cached_events,
     })
+}
+
+pub(crate) async fn cache_and_broadcast_peer(state: &SeedState, event: NostrEvent) -> bool {
+    let (inserted, _) = cache_and_broadcast_inner(state, event, false).await;
+    inserted
 }
 
 async fn publish_bot_post(
@@ -775,7 +911,7 @@ async fn publish_bot_post(
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-    Ok(cache_and_broadcast(&state, event).await)
+    Ok(cache_and_broadcast_local(&state, event).await)
 }
 
 async fn update_follows(
@@ -806,6 +942,9 @@ async fn update_follows(
         } else if let Some(existing) = guard.iter_mut().find(|(pk, _)| pk == &target_hex) {
             existing.1 = marker;
         } else {
+            if guard.len() >= MAX_FOLLOWS {
+                return Err((StatusCode::BAD_REQUEST, "Follow list exceeds maximum 500 entries"));
+            }
             guard.push((target_hex, marker));
         }
         guard.clone()
@@ -821,7 +960,7 @@ async fn update_follows(
 
     let event = sign_follow_list_event(&state, &snapshot)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(cache_and_broadcast(&state, event).await)
+    Ok(cache_and_broadcast_local(&state, event).await)
 }
 
 async fn broadcast_profile(
@@ -852,7 +991,7 @@ async fn broadcast_profile(
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-    Ok(cache_and_broadcast(&state, event).await)
+    Ok(cache_and_broadcast_local(&state, event).await)
 }
 
 async fn publish_mod_label(
@@ -867,7 +1006,7 @@ async fn publish_mod_label(
     let event = sign_mod_label_event(&state, payload.target_pubkey, payload.label, namespace, reason)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-    Ok(cache_and_broadcast(&state, event).await)
+    Ok(cache_and_broadcast_local(&state, event).await)
 }
 
 async fn ws_events(
@@ -875,12 +1014,22 @@ async fn ws_events(
     ws: WebSocketUpgrade,
     State(state): State<Arc<SeedState>>,
 ) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token, state.listen_port)?;
+    let is_local = require_ws_auth(&headers, &state)?;
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let allowed_ip = format!("http://127.0.0.1:{}", state.listen_port);
-        let allowed_name = format!("http://localhost:{}", state.listen_port);
-        if origin.contains('@') || (origin != allowed_ip && origin != allowed_name) {
+        if origin.contains('@') {
             return Err((StatusCode::FORBIDDEN, "Invalid WebSocket Origin"));
+        }
+        if is_local {
+            let allowed_ip = format!("http://127.0.0.1:{}", state.listen_port);
+            let allowed_name = format!("http://localhost:{}", state.listen_port);
+            if origin != allowed_ip && origin != allowed_name {
+                return Err((StatusCode::FORBIDDEN, "Invalid WebSocket Origin"));
+            }
+        } else if let Some(ref pub_host) = state.public_ws_host {
+            let allowed_https = format!("https://{pub_host}");
+            if origin != allowed_https {
+                return Err((StatusCode::FORBIDDEN, "Invalid WebSocket Origin"));
+            }
         }
     }
     let permit = state
@@ -933,6 +1082,8 @@ async fn handle_ws(
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
+    // `ring` is explicitly selected as the sole rustls crypto backend in Cargo.toml.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Load persistent secp256k1 signing key from SEED_NSEC or SEED_KEY_FILE
@@ -942,12 +1093,21 @@ async fn main() {
     let pubkey_hex = hex::encode(pubkey_bytes);
     let npub = encode_npub(&pubkey_bytes).unwrap_or_default();
 
-    // Generate random 32-byte Bearer token unless SEED_API_TOKEN is explicitly provided
-    let api_token = std::env::var("SEED_API_TOKEN").unwrap_or_else(|_| {
-        let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        hex::encode(bytes)
-    });
+    // Generate random 32-byte Bearer token unless SEED_API_TOKEN is explicitly provided (min 16 chars)
+    let api_token = resolve_api_token(std::env::var("SEED_API_TOKEN").ok().as_deref())
+        .expect("Invalid SEED_API_TOKEN configuration");
+    let ws_read_token =
+        resolve_optional_ws_read_token(std::env::var("SEED_WS_READ_TOKEN").ok().as_deref())
+            .expect("Invalid SEED_WS_READ_TOKEN configuration");
+    let public_ws_host = std::env::var("SEED_PUBLIC_WS_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let min_peer_pow_bits = std::env::var("SEED_MIN_PEER_POW_BITS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|b| b.min(64))
+        .unwrap_or(0);
 
     let listen_addr =
         std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
@@ -976,25 +1136,44 @@ async fn main() {
     }
 
     let (tx, _) = broadcast::channel(256);
+    let (relay_tx, _) = broadcast::channel(256);
     let state = Arc::new(SeedState {
         signing_key,
         pubkey_hex: pubkey_hex.clone(),
         npub: npub.clone(),
         api_token: api_token.clone(),
+        ws_read_token,
+        public_ws_host,
+        min_peer_pow_bits,
         cache: RwLock::new(initial_cache),
         cache_ids: RwLock::new(initial_cache_ids),
         follows: RwLock::new(persisted_follows),
         storage,
         tx,
+        relay_tx,
         ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
         post_timestamps: Mutex::new(VecDeque::with_capacity(MAX_POSTS_PER_MIN)),
         listen_port: addr.port(),
     });
 
     if let Ok(profile_ev) = build_bot_profile_event(&state) {
+        let storage_for_prof = Arc::clone(&state.storage);
+        let prof_for_db = profile_ev.clone();
+        let self_pk = state.pubkey_hex.clone();
+        if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
+            storage_for_prof.save_event_with_rules(&prof_for_db, MAX_CACHED_EVENTS, &self_pk)
+        })
+        .await
         {
             let mut cache = state.cache.write().await;
             let mut cache_ids = state.cache_ids.write().await;
+            cache.retain(|old| {
+                let replace = old.pubkey == profile_ev.pubkey && old.kind == 0;
+                if replace {
+                    cache_ids.remove(&old.id);
+                }
+                !replace
+            });
             if cache.len() >= MAX_CACHED_EVENTS {
                 if let Some(evicted) = cache.pop_front() {
                     cache_ids.remove(&evicted.id);
@@ -1009,7 +1188,7 @@ async fn main() {
             .map(str::trim)
             .filter(|r| p2p::is_valid_peer_url(r))
         {
-            let rx = state.tx.subscribe();
+            let rx = state.relay_tx.subscribe();
             tokio::spawn(relay_publisher_loop(relay.to_string(), profile_ev.clone(), rx));
         }
     }
@@ -1071,16 +1250,21 @@ mod tests {
         let pubkey_hex = hex::encode(pubkey_bytes);
         let npub = encode_npub(&pubkey_bytes).unwrap();
         let (tx, _) = broadcast::channel(16);
+        let (relay_tx, _) = broadcast::channel(16);
         SeedState {
             signing_key,
             pubkey_hex,
             npub,
-            api_token: "test-token-123".to_string(),
+            api_token: "test-token-1234567890".to_string(),
+            ws_read_token: None,
+            public_ws_host: None,
+            min_peer_pow_bits: 0,
             cache: RwLock::new(VecDeque::new()),
             cache_ids: RwLock::new(HashSet::new()),
             follows: RwLock::new(Vec::new()),
             storage: Arc::new(SeedStorage::open_in_memory().expect("in-memory test storage")),
             tx,
+            relay_tx,
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
             post_timestamps: Mutex::new(VecDeque::new()),
             listen_port: 8787,
@@ -1110,6 +1294,50 @@ mod tests {
         assert!(sanitize_text("spoof\u{202E}bidi").is_err());
         assert!(sanitize_text("join\u{2060}hidden").is_err());
         assert!(sanitize_text("tag\u{E0001}hidden").is_err());
+        assert!(sanitize_text("tab\thidden").is_err());
+        assert!(sanitize_text("math\u{2061}hidden").is_err());
+        assert!(sanitize_text("看www.evil.com吧").is_err());
+        assert!(sanitize_text("看evil.com吧").is_err());
+        assert!(sanitize_text("visit phishing.zip now").is_err());
+        assert!(sanitize_text("visit evil.xn--p1ai now").is_err());
+        assert!(sanitize_text("go to evil[.]com").is_err());
+        assert!(sanitize_text("go to evil(.)com").is_err());
+        assert!(sanitize_text("go to evil。com").is_err());
+        assert!(sanitize_text("ping [2606:4700:4700::1111] now").is_err());
+        assert!(sanitize_text("ping 2001:db8::1 now").is_err());
+    }
+
+    #[test]
+    fn require_auth_and_ws_auth_fail_closed_on_empty_or_cross_scope_tokens() {
+        assert!(resolve_api_token(Some("")).is_err());
+        assert!(resolve_api_token(Some("   short   ")).is_err());
+        assert!(resolve_api_token(Some("0123456789abcdef")).is_ok());
+        assert_eq!(resolve_api_token(None).unwrap().len(), 64);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "127.0.0.1:8787".parse().unwrap());
+        assert!(require_auth(&headers, "", 8787).is_err());
+        assert!(require_auth(&headers, "valid-token-123456", 8787).is_err());
+        headers.insert("authorization", "Bearer ".parse().unwrap());
+        assert!(require_auth(&headers, "", 8787).is_err());
+        headers.insert("authorization", "Bearer valid-token-123456".parse().unwrap());
+        assert!(require_auth(&headers, "valid-token-123456", 8787).is_ok());
+
+        let mut state = test_state();
+        state.ws_read_token = Some("ws-read-token-123456".to_string());
+        state.public_ws_host = Some("seed.example.com".to_string());
+
+        let mut pub_headers = HeaderMap::new();
+        pub_headers.insert("host", "seed.example.com".parse().unwrap());
+        pub_headers.insert(
+            "authorization",
+            format!("Bearer {}", state.api_token).parse().unwrap(),
+        );
+        // Admin token must NOT work on non-localhost public_ws_host
+        assert!(require_ws_auth(&pub_headers, &state).is_err());
+
+        pub_headers.insert("authorization", "Bearer ws-read-token-123456".parse().unwrap());
+        assert!(!require_ws_auth(&pub_headers, &state).unwrap());
     }
 
     #[test]

@@ -241,7 +241,7 @@ export async function runLruEviction(myPubkey?: string): Promise<number> {
     let remaining = profileCount;
     for (const p of oldestProfiles) {
       if (remaining <= 2000) break;
-      if (!pinnedPubkeys.has(p.pubkey) && !allFollowTargets.has(p.pubkey) && !p.bot) {
+      if (!pinnedPubkeys.has(p.pubkey) && !allFollowTargets.has(p.pubkey)) {
         toDeleteProfiles.push(p.pubkey);
         remaining--;
       }
