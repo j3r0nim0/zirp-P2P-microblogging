@@ -8,6 +8,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use bech32::{FromBase32, ToBase32, Variant};
 use futures_util::{SinkExt, StreamExt};
 use k256::schnorr::SigningKey;
 use rand::RngCore;
@@ -16,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
+    fs::{self, OpenOptions},
+    io::Write,
     net::SocketAddr,
+    path::Path,
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -72,12 +76,96 @@ struct BotPostResponse {
 struct SeedState {
     signing_key: SigningKey,
     pubkey_hex: String,
+    npub: String,
     api_token: String,
     cache: RwLock<VecDeque<NostrEvent>>,
     tx: broadcast::Sender<NostrEvent>,
     ws_semaphore: Arc<Semaphore>,
     post_timestamps: Mutex<VecDeque<Instant>>,
     listen_port: u16,
+}
+
+fn parse_signing_key(raw: &str) -> Result<SigningKey, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Signing key cannot be empty");
+    }
+
+    let bytes = if trimmed.to_ascii_lowercase().starts_with("nsec1") {
+        let (hrp, data, _variant) =
+            bech32::decode(trimmed).map_err(|_| "Invalid bech32 nsec key")?;
+        if hrp != "nsec" {
+            return Err("Invalid bech32 HRP (expected nsec)");
+        }
+        Vec::<u8>::from_base32(&data).map_err(|_| "Invalid base32 payload in nsec")?
+    } else {
+        hex::decode(trimmed).map_err(|_| "Invalid hex signing key")?
+    };
+
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "Signing key must be exactly 32 bytes")?;
+    SigningKey::from_bytes(&arr).map_err(|_| "Invalid secp256k1 scalar")
+}
+
+fn encode_npub(pubkey_bytes: &[u8]) -> Result<String, &'static str> {
+    bech32::encode("npub", pubkey_bytes.to_base32(), Variant::Bech32)
+        .map_err(|_| "Failed to encode npub")
+}
+
+fn encode_nsec(signing_key: &SigningKey) -> Result<String, &'static str> {
+    let bytes = signing_key.to_bytes();
+    bech32::encode("nsec", bytes.as_slice().to_base32(), Variant::Bech32)
+        .map_err(|_| "Failed to encode nsec")
+}
+
+fn load_or_create_signing_key_from(
+    env_nsec: Option<&str>,
+    key_file: &Path,
+) -> Result<(SigningKey, String), String> {
+    if let Some(raw) = env_nsec.map(str::trim).filter(|s| !s.is_empty()) {
+        let key = parse_signing_key(raw).map_err(|e| format!("Invalid SEED_NSEC: {e}"))?;
+        return Ok((key, "env:SEED_NSEC".to_string()));
+    }
+
+    if key_file.exists() {
+        let contents = fs::read_to_string(key_file)
+            .map_err(|e| format!("Failed to read keyfile {}: {e}", key_file.display()))?;
+        let key = parse_signing_key(&contents)
+            .map_err(|e| format!("Invalid keyfile {}: {e}", key_file.display()))?;
+        return Ok((key, format!("file:{}", key_file.display())));
+    }
+
+    if let Some(parent) = key_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
+    }
+
+    let key = SigningKey::random(&mut rand::rngs::OsRng);
+    let nsec = encode_nsec(&key).map_err(|e| e.to_string())?;
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(key_file)
+        .map_err(|e| format!("Failed to create keyfile {}: {e}", key_file.display()))?;
+    writeln!(file, "{nsec}")
+        .map_err(|e| format!("Failed to write keyfile {}: {e}", key_file.display()))?;
+
+    Ok((key, format!("created:{}", key_file.display())))
+}
+
+fn load_or_create_signing_key() -> Result<(SigningKey, String), String> {
+    let env_nsec = std::env::var("SEED_NSEC").ok();
+    let key_file_str =
+        std::env::var("SEED_KEY_FILE").unwrap_or_else(|_| "seed-node.key".to_string());
+    load_or_create_signing_key_from(env_nsec.as_deref(), Path::new(&key_file_str))
 }
 
 /// Constant-time byte comparison for Bearer token verification.
@@ -397,13 +485,14 @@ async fn dashboard(
   <h1>Tweeter Hybrid Seed Node</h1>
   <div class="card">
     <p><strong>Status:</strong> Running (localhost-only API)</p>
+    <p><strong>Bot npub:</strong> <code>{}</code></p>
     <p><strong>Bot Pubkey:</strong> <code>{}</code></p>
     <p><strong>Cached Events:</strong> {} / {}</p>
     <p><strong>Endpoints:</strong> <code>GET /health</code>, <code>GET /events</code>, <code>POST /post</code> (Bearer auth), <code>GET /ws</code> (Bearer auth)</p>
   </div>
 </body>
 </html>"#,
-        state.pubkey_hex, count, MAX_CACHED_EVENTS
+        state.npub, state.pubkey_hex, count, MAX_CACHED_EVENTS
     );
     Ok(Html(html))
 }
@@ -556,9 +645,12 @@ async fn main() {
     tracing_subscriber::fmt::init();
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // Generate or load secp256k1 signing key
-    let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
-    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    // Load persistent secp256k1 signing key from SEED_NSEC or SEED_KEY_FILE
+    let (signing_key, key_source) =
+        load_or_create_signing_key().expect("Failed to load or create seed signing key");
+    let pubkey_bytes = signing_key.verifying_key().to_bytes();
+    let pubkey_hex = hex::encode(pubkey_bytes);
+    let npub = encode_npub(&pubkey_bytes).unwrap_or_default();
 
     // Generate random 32-byte Bearer token unless SEED_API_TOKEN is explicitly provided
     let api_token = std::env::var("SEED_API_TOKEN").unwrap_or_else(|_| {
@@ -575,6 +667,7 @@ async fn main() {
     let state = Arc::new(SeedState {
         signing_key,
         pubkey_hex: pubkey_hex.clone(),
+        npub: npub.clone(),
         api_token: api_token.clone(),
         cache: RwLock::new(VecDeque::with_capacity(1024)),
         tx,
@@ -621,6 +714,8 @@ async fn main() {
     let token_fingerprint = hex::encode(Sha256::digest(api_token.as_bytes()));
     info!("Hybrid Seed Node listening on {addr}");
     info!("Bot Pubkey (secp256k1): {pubkey_hex}");
+    info!("Bot npub: {npub}");
+    info!("Key source: {key_source}");
     info!("Local API Bearer Token SHA-256 prefix: {}", &token_fingerprint[..8]);
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
@@ -634,11 +729,14 @@ mod tests {
 
     fn test_state() -> SeedState {
         let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
-        let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let pubkey_bytes = signing_key.verifying_key().to_bytes();
+        let pubkey_hex = hex::encode(pubkey_bytes);
+        let npub = encode_npub(&pubkey_bytes).unwrap();
         let (tx, _) = broadcast::channel(16);
         SeedState {
             signing_key,
             pubkey_hex,
+            npub,
             api_token: "test-token-123".to_string(),
             cache: RwLock::new(VecDeque::new()),
             tx,
@@ -751,5 +849,68 @@ mod tests {
 
         headers.append("host", "localhost:8787".parse().unwrap());
         assert!(validate_local_host(&headers, 8787).is_err());
+    }
+
+    #[test]
+    fn parse_signing_key_and_npub_round_trip() {
+        let original = SigningKey::random(&mut rand::rngs::OsRng);
+        let original_pubkey = hex::encode(original.verifying_key().to_bytes());
+        let hex_secret = hex::encode(original.to_bytes());
+        let nsec_secret = encode_nsec(&original).unwrap();
+        assert!(nsec_secret.starts_with("nsec1"));
+
+        let parsed_hex = parse_signing_key(&hex_secret).unwrap();
+        let parsed_nsec = parse_signing_key(&format!("  {nsec_secret}\n")).unwrap();
+        assert_eq!(hex::encode(parsed_hex.verifying_key().to_bytes()), original_pubkey);
+        assert_eq!(hex::encode(parsed_nsec.verifying_key().to_bytes()), original_pubkey);
+
+        let npub = encode_npub(&original.verifying_key().to_bytes()).unwrap();
+        assert!(npub.starts_with("npub1"));
+        let (hrp, data, _) = bech32::decode(&npub).unwrap();
+        assert_eq!(hrp, "npub");
+        assert_eq!(hex::encode(Vec::<u8>::from_base32(&data).unwrap()), original_pubkey);
+
+        assert!(parse_signing_key("").is_err());
+        assert!(parse_signing_key("not-a-valid-key").is_err());
+        assert!(parse_signing_key(&npub).is_err());
+    }
+
+    #[test]
+    fn keyfile_persistence_creates_0600_file_and_reloads_same_pubkey() {
+        let mut nonce = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let temp_path = std::env::temp_dir().join(format!(
+            "tweeter-seed-keytest-{}.key",
+            hex::encode(nonce)
+        ));
+        let _ = fs::remove_file(&temp_path);
+
+        let (k1, src1) = load_or_create_signing_key_from(None, &temp_path).unwrap();
+        assert!(src1.starts_with("created:"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&temp_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let (k2, src2) = load_or_create_signing_key_from(None, &temp_path).unwrap();
+        assert!(src2.starts_with("file:"));
+        assert_eq!(
+            hex::encode(k1.verifying_key().to_bytes()),
+            hex::encode(k2.verifying_key().to_bytes())
+        );
+
+        let env_key = SigningKey::random(&mut rand::rngs::OsRng);
+        let env_nsec = encode_nsec(&env_key).unwrap();
+        let (k3, src3) = load_or_create_signing_key_from(Some(&env_nsec), &temp_path).unwrap();
+        assert_eq!(src3, "env:SEED_NSEC");
+        assert_eq!(
+            hex::encode(k3.verifying_key().to_bytes()),
+            hex::encode(env_key.verifying_key().to_bytes())
+        );
+
+        let _ = fs::remove_file(&temp_path);
     }
 }

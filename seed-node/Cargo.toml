@@ -6,6 +6,7 @@ description = "Hardened Hybrid Seed Peer & Local Bot API Daemon for Project Twee
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
+bech32 = "0.9"
 futures-util = "0.3"
 hex = "0.4"
 k256 = { version = "0.13", features = ["schnorr"] }
