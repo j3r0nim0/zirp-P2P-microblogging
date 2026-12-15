@@ -30,13 +30,18 @@ export interface BotPostResponse {
 export interface SeedNodeClientOptions {
   seedUrl?: string;
   apiToken?: string;
+  allowRemoteHttps?: boolean;
   fetchFn?: typeof fetch;
 }
 
 /**
- * Ensures SEED_URL points only to localhost/127.0.0.1 over HTTP or any HTTPS endpoint.
+ * Ensures SEED_URL points only to localhost/127.0.0.1 (http or https) by default,
+ * or to an explicit HTTPS endpoint when `allowRemoteHttps` (`ALLOW_REMOTE_SEED_URL=true`) is enabled.
  */
-export function validateSeedUrl(raw: string): string {
+export function validateSeedUrl(
+  raw: string,
+  allowRemoteHttps = process.env.ALLOW_REMOTE_SEED_URL === 'true'
+): string {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error('SEED_URL cannot be empty');
@@ -56,11 +61,13 @@ export function validateSeedUrl(raw: string): string {
     throw new Error('SEED_URL must not contain query parameters or hash fragments');
   }
 
-  const isLocalHttp =
-    parsed.protocol === 'http:' &&
-    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
-  if (parsed.protocol !== 'https:' && !isLocalHttp) {
-    throw new Error('SEED_URL must use http://127.0.0.1, http://localhost, or https://');
+  const isLoopbackHost = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+  const isLocal = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLoopbackHost;
+  const isAllowedRemote = allowRemoteHttps && parsed.protocol === 'https:';
+  if (!isLocal && !isAllowedRemote) {
+    throw new Error(
+      'SEED_URL must use http(s)://127.0.0.1 or localhost (set ALLOW_REMOTE_SEED_URL=true for remote https://)'
+    );
   }
 
   const normalized = parsed.toString().replace(/\/+$/, '');
@@ -73,7 +80,10 @@ export class SeedNodeClient {
   private readonly fetchFn: typeof fetch;
 
   constructor(options: SeedNodeClientOptions = {}) {
-    this.baseUrl = validateSeedUrl(options.seedUrl ?? process.env.SEED_URL ?? 'http://127.0.0.1:8787');
+    this.baseUrl = validateSeedUrl(
+      options.seedUrl ?? process.env.SEED_URL ?? 'http://127.0.0.1:8787',
+      options.allowRemoteHttps ?? process.env.ALLOW_REMOTE_SEED_URL === 'true'
+    );
     this.apiToken = (options.apiToken ?? process.env.SEED_API_TOKEN ?? '').trim();
     this.fetchFn = options.fetchFn ?? fetch;
   }

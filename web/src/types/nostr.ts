@@ -126,6 +126,18 @@ export type WorkerRequest =
       type: 'SYNC_ENCRYPTED_MUTE_LIST';
       requestId: string;
       myPubkey: string;
+    }
+  | {
+      type: 'MINE_POW';
+      requestId: string;
+      unsigned: {
+        pubkey: string;
+        created_at: number;
+        kind: number;
+        tags: string[][];
+        content: string;
+      };
+      targetBits: number;
     };
 
 export type WorkerResponse =
@@ -142,6 +154,13 @@ export type WorkerResponse =
       requestId: string;
       event?: NostrEvent;
       error?: string;
+    }
+  | {
+      type: 'POW_RESULT';
+      requestId: string;
+      tags: string[][];
+      id: string;
+      bits: number;
     };
 
 export interface MeshStatus {

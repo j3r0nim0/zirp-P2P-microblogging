@@ -6,6 +6,7 @@ import {
   assessPubkey,
   detectBehavioralAutomation,
   loadPrefetchedWotContext,
+  type PrefetchedWotContext,
 } from '../lib/heuristics';
 import { decryptLocalSecretKeyBytes } from '../lib/keystore';
 import { addToLocalBlacklist } from '../lib/moderation';
@@ -71,14 +72,21 @@ async function passesRateLimit(
     return sameKindHour < MAX_META_EVENTS_PER_HOUR;
   }
 
-  if (isBot && isDirectFollow) return true;
-
   const recentPosts = recentByAuthor.filter((row) => row.kind === 1);
   const hourCreated = recentPosts.filter((r) => r.created_at >= hourAgo).length;
   const hourReceived = recentPosts.filter((r) => r.received_at >= hourAgo).length;
+  const minCreated = recentPosts.filter((r) => r.created_at >= minAgo).length;
+  const minReceived = recentPosts.filter((r) => r.received_at >= minAgo).length;
+
+  if (isBot && isDirectFollow) {
+    return minCreated < 6 && minReceived < 6 && hourCreated < 60 && hourReceived < 60;
+  }
 
   if (isBot) {
     return (
+      recentPosts.length < 100 &&
+      minCreated < 3 &&
+      minReceived < 3 &&
       hourCreated < MAX_VOUCHED_BOT_POSTS_PER_HOUR &&
       hourReceived < MAX_VOUCHED_BOT_POSTS_PER_HOUR
     );
@@ -89,8 +97,6 @@ async function passesRateLimit(
     return false;
   }
 
-  const minCreated = recentPosts.filter((r) => r.created_at >= minAgo).length;
-  const minReceived = recentPosts.filter((r) => r.received_at >= minAgo).length;
   if (minCreated >= MAX_HUMAN_BURST_PER_MIN || minReceived >= MAX_HUMAN_BURST_PER_MIN) {
     return false;
   }
@@ -118,19 +124,31 @@ async function isBlacklisted(ev: NostrEvent): Promise<boolean> {
   return false;
 }
 
-function validateRepostPayload(ev: NostrEvent, nowSec: number): boolean {
+async function validateRepostPayload(
+  ev: NostrEvent,
+  nowSec: number,
+  myPubkey?: string,
+  prefetchedWot?: PrefetchedWotContext
+): Promise<boolean> {
   if (ev.kind !== 6) return true;
+  const eTag = ev.tags.find((t) => t[0] === 'e' && typeof t[1] === 'string' && /^[0-9a-f]{64}$/.test(t[1]));
+  if (!eTag) return false;
   if (!ev.content) return true;
   try {
     const embedded = JSON.parse(ev.content) as NostrEvent;
     if (embedded.kind !== 1) return false;
-    const eTag = ev.tags.find((t) => t[0] === 'e' && t[1]);
-    if (eTag && eTag[1] !== embedded.id) return false;
+    if (eTag[1] !== embedded.id) return false;
     const pTag = ev.tags.find((t) => t[0] === 'p' && t[1]);
     if (pTag && pTag[1] !== embedded.pubkey) return false;
     const check = validateEventEnvelope(embedded, nowSec);
     if (!check.ok) return false;
-    return verifyEvent(embedded);
+    if (!verifyEvent(embedded)) return false;
+    if (await isBlacklisted(embedded)) return false;
+    const trust = await assessPubkey(embedded.pubkey, myPubkey, {
+      skipBehavioral: true,
+      prefetched: prefetchedWot,
+    });
+    return !trust.isQuarantined;
   } catch {
     return false;
   }
@@ -333,7 +351,7 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
     }
 
     // 6b. Validate embedded JSON for kind: 6 reposts
-    if (ev.kind === 6 && !validateRepostPayload(ev, nowSec)) {
+    if (ev.kind === 6 && !(await validateRepostPayload(ev, nowSec, myPubkey, prefetchedWot))) {
       rejectedCount++;
       peerPenalty += 3;
       continue;
@@ -385,8 +403,16 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
           rejectedCount++;
           continue;
         }
-      } else if (ev.kind === 1) {
-        if (isBot && !isDirectFollow && !isVouchedBot && !settings.enableBotDiscovery) {
+      } else if (ev.kind === 1 || ev.kind === 6 || ev.kind === 0) {
+        const isRelayBotChannel =
+          peerId === 'nostr-relay-bots' || peerId === 'nostr-relay-stream';
+        if (
+          isBot &&
+          !isDirectFollow &&
+          !isVouchedBot &&
+          !settings.enableBotDiscovery &&
+          (ev.kind !== 0 || !isRelayBotChannel)
+        ) {
           rejectedCount++;
           continue;
         }
@@ -502,6 +528,19 @@ self.onmessage = async (msg: MessageEvent<WorkerRequest>) => {
     } finally {
       if (sk) sk.fill(0);
     }
+    return;
+  }
+
+  if (req.type === 'MINE_POW') {
+    const mined = mineNip13Nonce(req.unsigned, req.targetBits);
+    const res: WorkerResponse = {
+      type: 'POW_RESULT',
+      requestId: req.requestId,
+      tags: mined.tags,
+      id: mined.id,
+      bits: mined.bits,
+    };
+    self.postMessage(res);
     return;
   }
 

@@ -100,7 +100,11 @@ async function saveEncryptedMnemonic(phrase: string, pubkey: string): Promise<vo
  */
 export async function loadOrCreateIdentity(preferNip07 = false): Promise<ActiveIdentity> {
   if (preferNip07 && typeof window !== 'undefined' && window.nostr) {
-    const pubkey = await window.nostr.getPublicKey();
+    const rawPubkey = await window.nostr.getPublicKey();
+    const pubkey = typeof rawPubkey === 'string' ? rawPubkey.trim().toLowerCase() : '';
+    if (!/^[0-9a-f]{64}$/.test(pubkey)) {
+      throw new Error('NIP-07 extension returned an invalid pubkey');
+    }
     return {
       pubkey,
       npub: nip19.npubEncode(pubkey),

@@ -1,4 +1,4 @@
-import { db } from './db';
+import { db, type BlacklistEntry } from './db';
 import type { ReportCategory } from '../types/nostr';
 
 /**
@@ -24,7 +24,27 @@ export async function addToLocalBlacklist(
   } else if (type === 'event') {
     await db.events.delete(normalizedKey);
     await db.events.where('reply_to').equals(normalizedKey).delete();
+  } else if (type === 'word') {
+    await db.events
+      .where('kind')
+      .equals(1)
+      .filter((ev) => ev.content.toLowerCase().includes(normalizedKey))
+      .delete();
   }
+}
+
+export function isEventMuted(
+  ev: { id: string; pubkey: string; content: string; reply_to?: string },
+  entries: BlacklistEntry[]
+): boolean {
+  if (entries.length === 0) return false;
+  const lowerContent = ev.content ? ev.content.toLowerCase() : '';
+  for (const entry of entries) {
+    if (entry.type === 'pubkey' && ev.pubkey === entry.key) return true;
+    if (entry.type === 'event' && (ev.id === entry.key || ev.reply_to === entry.key)) return true;
+    if (entry.type === 'word' && lowerContent && lowerContent.includes(entry.key)) return true;
+  }
+  return false;
 }
 
 export async function removeFromLocalBlacklist(key: string): Promise<void> {
@@ -32,7 +52,8 @@ export async function removeFromLocalBlacklist(key: string): Promise<void> {
 }
 
 /**
- * Mutes all bots whose kind: 0 `operator` field points to the given operator pubkey.
+ * Mutes all bots whose kind: 0 `operator` field points to the given operator pubkey
+ * AND where the operator has cryptographically signed an `"operator-of"` edge for the bot.
  */
 export async function muteAllBotsByOperator(operatorPubkey: string): Promise<number> {
   const bots = await db.profiles
@@ -41,10 +62,15 @@ export async function muteAllBotsByOperator(operatorPubkey: string): Promise<num
     .filter((p) => p.bot)
     .toArray();
 
+  let mutedCount = 0;
   for (const bot of bots) {
-    await addToLocalBlacklist(bot.pubkey, 'pubkey');
+    const claimEdge = await db.follows.get(`${operatorPubkey}:${bot.pubkey}`);
+    if (claimEdge && claimEdge.marker === 'operator-of') {
+      await addToLocalBlacklist(bot.pubkey, 'pubkey');
+      mutedCount++;
+    }
   }
-  return bots.length;
+  return mutedCount;
 }
 
 export function buildReportTemplate(

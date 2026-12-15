@@ -2,10 +2,14 @@ import { describe, it, expect, vi } from 'vitest';
 import { SeedNodeClient, validateSeedUrl } from '../client.js';
 
 describe('validateSeedUrl', () => {
-  it('accepts localhost/127.0.0.1 HTTP and any HTTPS URL and trims trailing slashes', () => {
+  it('accepts localhost/127.0.0.1 HTTP/HTTPS by default and remote HTTPS only when opted in', () => {
     expect(validateSeedUrl('http://127.0.0.1:8787/')).toBe('http://127.0.0.1:8787');
     expect(validateSeedUrl('http://localhost:8787')).toBe('http://localhost:8787');
-    expect(validateSeedUrl('https://seed.example.com/api/')).toBe('https://seed.example.com/api');
+    expect(validateSeedUrl('https://localhost:8787/')).toBe('https://localhost:8787');
+    expect(() => validateSeedUrl('https://seed.example.com/api/')).toThrow();
+    expect(validateSeedUrl('https://seed.example.com/api/', true)).toBe(
+      'https://seed.example.com/api'
+    );
   });
 
   it('rejects plain HTTP on non-localhost hosts, credentials, query strings, and hashes', () => {

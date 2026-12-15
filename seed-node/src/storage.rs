@@ -129,37 +129,112 @@ impl SeedStorage {
         Ok(events)
     }
 
-    /// Persists a single Nostr event and caps stored rows to `max_events`.
-    /// Passing `0` skips pruning. Duplicate event IDs are ignored while preserving order.
-    pub fn save_event_capped(&self, ev: &NostrEvent, max_events: usize) -> Result<(), String> {
+    /// Persists a single Nostr event enforcing NIP-01 replaceable conflict resolution
+    /// (`kind: 0, 3, 10002`) and caps stored rows to `max_events`, evicting non-`self_pubkey`
+    /// rows first. Returns `true` if inserted, `false` if ignored as duplicate/stale.
+    pub fn save_event_with_rules(
+        &self,
+        ev: &NostrEvent,
+        max_events: usize,
+        self_pubkey: &str,
+    ) -> Result<bool, String> {
         let created_at = i64::try_from(ev.created_at)
             .map_err(|_| format!("Event created_at overflows i64: {}", ev.created_at))?;
         let kind = i64::from(ev.kind);
         let tags_json = serde_json::to_string(&ev.tags)
             .map_err(|e| format!("Failed to serialize event tags: {e}"))?;
 
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| "SQLite connection mutex poisoned".to_string())?;
-        conn.execute(
-            "INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags_json, content, sig)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![ev.id, ev.pubkey, created_at, kind, tags_json, ev.content, ev.sig],
-        )
-        .map_err(|e| format!("Failed to save event {}: {e}", ev.id))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to begin save_event transaction: {e}"))?;
 
-        if max_events > 0 {
-            let offset_i64 = i64::try_from(max_events).unwrap_or(i64::MAX);
-            conn.execute(
-                "DELETE FROM events WHERE seq <= (
-                     SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?1
-                 )",
-                params![offset_i64],
+        if matches!(ev.kind, 0 | 3 | 10002) {
+            let existing: Vec<(String, i64)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, created_at FROM events WHERE pubkey = ?1 AND kind = ?2")
+                    .map_err(|e| format!("Failed to prepare replaceable check: {e}"))?;
+                let rows = stmt
+                    .query_map(params![ev.pubkey, kind], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .map_err(|e| format!("Failed to query replaceable events: {e}"))?;
+                let mut items = Vec::new();
+                for row in rows {
+                    items.push(row.map_err(|e| format!("Failed to read replaceable row: {e}"))?);
+                }
+                items
+            };
+
+            for (old_id, old_created_raw) in existing {
+                let old_created = u64::try_from(old_created_raw).unwrap_or(0);
+                if old_created > ev.created_at
+                    || (old_created == ev.created_at && old_id <= ev.id)
+                {
+                    return Ok(false);
+                }
+            }
+
+            tx.execute(
+                "DELETE FROM events WHERE pubkey = ?1 AND kind = ?2",
+                params![ev.pubkey, kind],
             )
-            .map_err(|e| format!("Failed to prune old SQLite events: {e}"))?;
+            .map_err(|e| format!("Failed to replace older event for {}: {e}", ev.pubkey))?;
         }
 
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags_json, content, sig)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![ev.id, ev.pubkey, created_at, kind, tags_json, ev.content, ev.sig],
+            )
+            .map_err(|e| format!("Failed to save event {}: {e}", ev.id))?;
+
+        if inserted == 0 {
+            return Ok(false);
+        }
+
+        if max_events > 0 {
+            let total_raw: i64 = tx
+                .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+                .map_err(|e| format!("Failed to count SQLite events: {e}"))?;
+            let total = usize::try_from(total_raw).unwrap_or(0);
+            if total > max_events {
+                let overflow = total - max_events;
+                let deleted_other = tx
+                    .execute(
+                        "DELETE FROM events WHERE seq IN (
+                             SELECT seq FROM events WHERE pubkey != ?1 ORDER BY seq ASC LIMIT ?2
+                         )",
+                        params![self_pubkey, i64::try_from(overflow).unwrap_or(i64::MAX)],
+                    )
+                    .map_err(|e| format!("Failed to prune non-self SQLite events: {e}"))?;
+                if deleted_other < overflow {
+                    let rem = overflow - deleted_other;
+                    tx.execute(
+                        "DELETE FROM events WHERE seq IN (
+                             SELECT seq FROM events ORDER BY seq ASC LIMIT ?1
+                         )",
+                        params![i64::try_from(rem).unwrap_or(i64::MAX)],
+                    )
+                    .map_err(|e| format!("Failed to prune remaining SQLite events: {e}"))?;
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Failed to commit save_event transaction: {e}"))?;
+        Ok(true)
+    }
+
+    /// Persists a single Nostr event and caps stored rows to `max_events`.
+    /// Passing `0` skips pruning. Duplicate event IDs are ignored while preserving order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn save_event_capped(&self, ev: &NostrEvent, max_events: usize) -> Result<(), String> {
+        let _ = self.save_event_with_rules(ev, max_events, "")?;
         Ok(())
     }
 
@@ -372,5 +447,47 @@ mod tests {
         assert_eq!(remaining[2].content, "Note 5");
 
         cleanup_db_files(&db_path);
+    }
+
+    #[test]
+    fn save_event_with_rules_enforces_replaceable_and_pins_self_pubkey() {
+        let storage = SeedStorage::open_in_memory().unwrap();
+        let self_pk = "11".repeat(32);
+        let peer_pk = "22".repeat(32);
+
+        let mut self_ev = make_event("1", 1_700_000_001, 1, "Self pinned post");
+        self_ev.pubkey = self_pk.clone();
+        assert!(storage.save_event_with_rules(&self_ev, 3, &self_pk).unwrap());
+
+        for idx in 2..=5u64 {
+            let mut peer_ev = make_event(&idx.to_string(), 1_700_000_000 + idx, 1, &format!("Peer {idx}"));
+            peer_ev.pubkey = peer_pk.clone();
+            assert!(storage.save_event_with_rules(&peer_ev, 3, &self_pk).unwrap());
+        }
+
+        let remaining = storage.load_events(10).unwrap();
+        assert_eq!(remaining.len(), 3);
+        assert!(remaining.iter().any(|e| e.id == self_ev.id));
+
+        // Replaceable kind: 0 newer replaces older, older does not replace newer
+        let mut prof_new = make_event("a", 1_700_000_100, 0, r#"{"name":"New"}"#);
+        prof_new.pubkey = peer_pk.clone();
+        assert!(storage.save_event_with_rules(&prof_new, 10, &self_pk).unwrap());
+
+        let mut prof_old = make_event("b", 1_700_000_050, 0, r#"{"name":"Old"}"#);
+        prof_old.pubkey = peer_pk.clone();
+        assert!(!storage.save_event_with_rules(&prof_old, 10, &self_pk).unwrap());
+
+        let mut prof_tie_higher_id = make_event("f", 1_700_000_100, 0, r#"{"name":"Higher"}"#);
+        prof_tie_higher_id.pubkey = peer_pk.clone();
+        assert!(!storage
+            .save_event_with_rules(&prof_tie_higher_id, 10, &self_pk)
+            .unwrap());
+
+        let mut prof_tie_lower_id = make_event("0", 1_700_000_100, 0, r#"{"name":"Lower"}"#);
+        prof_tie_lower_id.pubkey = peer_pk.clone();
+        assert!(storage
+            .save_event_with_rules(&prof_tie_lower_id, 10, &self_pk)
+            .unwrap());
     }
 }
