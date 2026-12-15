@@ -69,6 +69,12 @@ export interface AppSettings {
   maxCacheDays: number;
   wsRelayFallbackUrl: string;
   useWsRelayFallback: boolean;
+  customIceServers: string;
+  useCustomIceServers: boolean;
+  forceTurnRelay?: boolean;
+  enableHybridRelaySync?: boolean;
+  welcomeBotSeeded?: boolean;
+  ipNoticeDismissed?: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -84,6 +90,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxCacheDays: 30,
   wsRelayFallbackUrl: '',
   useWsRelayFallback: false,
+  customIceServers: '',
+  useCustomIceServers: false,
+  forceTurnRelay: false,
+  enableHybridRelaySync: false,
+  welcomeBotSeeded: false,
+  ipNoticeDismissed: false,
 };
 
 /**
