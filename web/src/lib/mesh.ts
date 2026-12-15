@@ -1,10 +1,27 @@
-import { joinRoom, type DataPayload, type Room } from 'trystero/nostr';
+import { joinRoom, scale, type DataPayload, type Room } from 'trystero';
 import { db, getSettings, runLruEviction } from './db';
 import type { ActiveIdentity } from './keystore';
 import { buildReportTemplate } from './moderation';
 import { buildRanges, diffRanges } from './negentropy';
 import { sanitizePostText } from './sanitizer';
-import { DEFAULT_NOSTR_RELAYS, GLOBAL_LOBBY_SHARD } from './shards';
+import {
+  GOSSIP_FANOUT,
+  MAX_ACTIVE_SHARDS,
+  MAX_PEERS_PER_SHARD,
+  MAX_TOTAL_PEERS,
+  PEER_SHED_COOLDOWN_MS,
+  selectGossipTargets,
+  selectPriorityShards,
+  shouldAcceptPeer,
+} from './overlay';
+import {
+  DEFAULT_ICE_SERVERS,
+  DEFAULT_NOSTR_RELAYS,
+  buildRelaySyncFilters,
+  getAuthorShard,
+  parseIceServersInput,
+} from './shards';
+import { WELCOME_BOT_PUBKEY } from './welcomeBot';
 import type {
   MeshStatus,
   NegentropyPayload,
@@ -24,6 +41,9 @@ const MAX_BANNED_MAP_SIZE = 1000;
 const MAX_EVENTS_PER_MIN_PER_PEER = 60;
 const MAX_NEG_ROUNDS_PER_MIN = 8;
 const MAX_NEG_RANGES_PER_MSG = 16;
+const MAX_GLOBAL_EGRESS_PER_MIN = 240;
+const MAX_OFFERED_IDS_PER_PEER = 500;
+const MAX_SHED_MAP_SIZE = 2000;
 const WORKER_TIMEOUT_MS = 15_000;
 
 type StatusListener = (status: MeshStatus) => void;
@@ -43,17 +63,24 @@ class MeshController {
   >();
   private channel: BroadcastChannel;
   private rooms = new Map<string, Room>();
+  private shardPeers = new Map<string, Set<string>>();
   private sendBatchMap = new Map<string, (payload: { events: NostrEvent[] }, targetPeer?: string) => void>();
   private sendNegMap = new Map<string, (payload: NegentropyPayload, targetPeer?: string) => void>();
   private peers = new Set<string>();
   private bannedPeers = new Map<string, number>();
+  private shedPeers = new Map<string, number>();
   private peerIngressCounts = new Map<string, { windowStart: number; count: number }>();
   private peerNegCounts = new Map<string, { windowStart: number; count: number }>();
+  private offeredIdsByPeer = new Map<string, Set<string>>();
+  private globalEgressWindow = { windowStart: Date.now(), count: 0 };
   private isLeader = false;
   private statusListeners = new Set<StatusListener>();
   private started = false;
   private myPubkey?: string;
   private activeRelays: string[] = DEFAULT_NOSTR_RELAYS;
+  private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
+  private forceTurnRelay = false;
+  private hybridRelaySync = false;
   private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
 
   constructor() {
@@ -87,7 +114,9 @@ class MeshController {
         const stored = await db.events.get(data.eventId);
         if (stored && stored.kind !== 10000) {
           const { id, pubkey, created_at, kind, tags, content, sig } = stored;
-          this.gossipEvents([{ id, pubkey, created_at, kind, tags, content, sig }]);
+          const verifiedEvent: NostrEvent = { id, pubkey, created_at, kind, tags, content, sig };
+          this.gossipEvents([verifiedEvent]);
+          void this.publishEventToRelays(verifiedEvent);
         }
       } else if (data.type === 'STATUS_UPDATE' && data.status && !this.isLeader) {
         this.emitStatus(data.status);
@@ -97,6 +126,9 @@ class MeshController {
 
   public setMyPubkey(pubkey: string) {
     this.myPubkey = pubkey;
+    if (this.isLeader) {
+      void this.joinWotShards();
+    }
   }
 
   public getStatus(): MeshStatus {
@@ -136,7 +168,7 @@ class MeshController {
 
   private closePeerConnection(peerId: string) {
     for (const room of this.rooms.values()) {
-      const pc = room.getPeers()[peerId];
+      const pc = room.getPeers()[peerId]?.connection;
       if (pc) {
         try {
           pc.close();
@@ -145,6 +177,32 @@ class MeshController {
         }
       }
     }
+  }
+
+  private closePeerInShard(shardId: string, peerId: string) {
+    const pc = this.rooms.get(shardId)?.getPeers()[peerId]?.connection;
+    if (pc) {
+      try {
+        pc.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  private isPeerInAnyShard(peerId: string): boolean {
+    for (const peers of this.shardPeers.values()) {
+      if (peers.has(peerId)) return true;
+    }
+    return false;
+  }
+
+  private recordShedPeer(shardId: string, peerId: string) {
+    if (this.shedPeers.size >= MAX_SHED_MAP_SIZE) {
+      const oldest = this.shedPeers.keys().next().value;
+      if (oldest) this.shedPeers.delete(oldest);
+    }
+    this.shedPeers.set(`${shardId}:${peerId}`, Date.now() + PEER_SHED_COOLDOWN_MS);
   }
 
   private callWorker(req: WorkerRequest): Promise<WorkerResponse> {
@@ -193,57 +251,300 @@ class MeshController {
       this.mode = 'nostr-relays';
     }
 
-    this.joinShard(GLOBAL_LOBBY_SHARD);
+    this.iceServers =
+      settings.useCustomIceServers && settings.customIceServers?.trim()
+        ? parseIceServersInput(settings.customIceServers)
+        : DEFAULT_ICE_SERVERS;
+    this.forceTurnRelay = Boolean(settings.useCustomIceServers && settings.forceTurnRelay);
+    this.hybridRelaySync = Boolean(settings.enableHybridRelaySync);
+
+    await this.joinWotShards();
+    void this.syncBotsFromRelays();
+
+    const scheduleRelaySync = () => {
+      const delay = 60_000 + Math.floor(Math.random() * 25_000);
+      window.setTimeout(() => {
+        void this.syncBotsFromRelays().finally(scheduleRelaySync);
+      }, delay);
+    };
+    scheduleRelaySync();
 
     setInterval(() => {
       void runLruEviction(this.myPubkey);
-      // Sweep expired ban entries
+      // Sweep expired ban and shed cooldown entries
       const t = Date.now();
       for (const [pid, until] of this.bannedPeers) {
         if (until <= t) this.bannedPeers.delete(pid);
+      }
+      for (const [key, until] of this.shedPeers) {
+        if (until <= t) this.shedPeers.delete(key);
       }
     }, 10 * 60 * 1000);
 
     this.emitStatus();
   }
 
+  public async joinWotShards() {
+    if (!this.isLeader) return;
+    if (!this.myPubkey) return;
+
+    const follows = await db.follows.where('follower').equals(this.myPubkey).toArray();
+    const followedPubkeys = follows
+      .map((edge) => edge.target)
+      .filter((target) => target !== WELCOME_BOT_PUBKEY);
+
+    const targetShards = selectPriorityShards(this.myPubkey, followedPubkeys, MAX_ACTIVE_SHARDS);
+    for (const shardId of targetShards) {
+      this.joinShard(shardId);
+    }
+  }
+
+  private queryRelayOnce(
+    url: string,
+    filter: Record<string, unknown>,
+    timeoutMs = 5000
+  ): Promise<NostrEvent[]> {
+    return new Promise((resolve) => {
+      const collected: NostrEvent[] = [];
+      const subId = `tweeter-${Math.random().toString(36).slice(2, 10)}`;
+      let settled = false;
+      let ws: WebSocket | null = null;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify(['CLOSE', subId]));
+          } catch {
+            // ignore close frame errors
+          }
+        }
+        try {
+          ws?.close();
+        } catch {
+          // ignore
+        }
+        resolve(collected);
+      };
+
+      const timer = window.setTimeout(finish, timeoutMs);
+
+      try {
+        ws = new WebSocket(url);
+        ws.onopen = () => {
+          ws?.send(JSON.stringify(['REQ', subId, filter]));
+        };
+        ws.onmessage = (msg) => {
+          const raw = String(msg.data ?? '');
+          if (raw.length > 16_384) return;
+          try {
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) return;
+            if (parsed[0] === 'EVENT' && parsed[1] === subId && parsed[2]) {
+              collected.push(parsed[2] as NostrEvent);
+              if (collected.length >= 200) {
+                finish();
+              }
+            } else if (parsed[0] === 'EOSE' && parsed[1] === subId) {
+              finish();
+            }
+          } catch {
+            // ignore malformed relay frames
+          }
+        };
+        ws.onerror = finish;
+        ws.onclose = finish;
+      } catch {
+        finish();
+      }
+    });
+  }
+
+  public setHybridRelaySync(enabled: boolean) {
+    this.hybridRelaySync = enabled;
+    if (enabled && this.isLeader) {
+      void this.syncBotsFromRelays();
+    }
+  }
+
+  private publishEventToRelay(
+    url: string,
+    event: NostrEvent,
+    timeoutMs = 4000
+  ): Promise<boolean> {
+    if (!url.startsWith('wss://')) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      let ws: WebSocket | null = null;
+
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          ws?.close();
+        } catch {
+          // ignore close errors
+        }
+        resolve(ok);
+      };
+
+      const timer = window.setTimeout(() => finish(false), timeoutMs);
+
+      try {
+        ws = new WebSocket(url);
+        ws.onopen = () => {
+          ws?.send(JSON.stringify(['EVENT', event]));
+        };
+        ws.onmessage = (msg) => {
+          const raw = String(msg.data ?? '');
+          if (raw.length > 4096) return;
+          try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed[0] === 'OK' && parsed[1] === event.id) {
+              finish(parsed[2] === true);
+            }
+          } catch {
+            // ignore malformed relay frames
+          }
+        };
+        ws.onerror = () => finish(false);
+        ws.onclose = () => finish(false);
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  private async publishEventToRelays(event: NostrEvent): Promise<void> {
+    if (!this.isLeader || !this.hybridRelaySync || this.activeRelays.length === 0) return;
+    if (event.kind === 10000 || event.pubkey === WELCOME_BOT_PUBKEY) return;
+    await Promise.allSettled(
+      this.activeRelays.map((relay) => this.publishEventToRelay(relay, event))
+    );
+  }
+
+  /**
+   * Fetches signed bot profiles (kind: 0), bot posts (kind: 1) tagged
+   * `#t: ['tweeter-bot']`, subscribed NIP-32 mod pack labels (kind: 1985),
+   * and (when Hybrid Relay Sync is enabled) followed human events from active
+   * Nostr relays independently so one dead relay never blocks others.
+   */
+  public async syncBotsFromRelays() {
+    if (!this.isLeader || this.activeRelays.length === 0) return;
+    try {
+      const since = Math.floor(Date.now() / 1000) - 7 * 24 * 3600;
+      const packs = await db.mod_packs.toArray();
+      let followedPubkeys: string[] = [];
+      if (this.hybridRelaySync && this.myPubkey) {
+        const follows = await db.follows.where('follower').equals(this.myPubkey).toArray();
+        followedPubkeys = follows.map((edge) => edge.target);
+      }
+
+      const filters = buildRelaySyncFilters({
+        since,
+        modPackPubkeys: packs.map((p) => p.pubkey),
+        hybridEnabled: this.hybridRelaySync,
+        myPubkey: this.myPubkey,
+        followedPubkeys,
+        excludePubkeys: [WELCOME_BOT_PUBKEY],
+      });
+
+      const queries = this.activeRelays.flatMap((relay) =>
+        filters.map((filter) => this.queryRelayOnce(relay, filter))
+      );
+      const settled = await Promise.allSettled(queries);
+
+      const deduped = new Map<string, NostrEvent>();
+      for (const item of settled) {
+        if (item.status !== 'fulfilled') continue;
+        for (const ev of item.value) {
+          if (ev && typeof ev.id === 'string' && !deduped.has(ev.id)) {
+            deduped.set(ev.id, ev);
+          }
+        }
+      }
+
+      const events = Array.from(deduped.values());
+      if (events.length === 0) return;
+
+      const res = await this.callWorker({
+        type: 'INGEST_EVENTS',
+        requestId: crypto.randomUUID(),
+        events,
+        peerId: 'nostr-relay-bots',
+        myPubkey: this.myPubkey,
+      });
+      if (res.type === 'INGEST_RESULT' && res.accepted.length > 0) {
+        this.gossipEvents(res.accepted);
+      }
+    } catch {
+      // Relay query is best-effort; WebRTC mesh remains primary
+    }
+  }
+
   public joinShard(shardId: string) {
-    if (!this.isLeader || this.rooms.has(shardId)) return;
+    if (!this.isLeader || this.rooms.has(shardId) || this.rooms.size >= MAX_ACTIVE_SHARDS) return;
+
+    const rtcConfig: RTCConfiguration = this.forceTurnRelay
+      ? { iceServers: this.iceServers, iceTransportPolicy: 'relay' }
+      : { iceServers: this.iceServers };
 
     const room = joinRoom(
       {
         appId: APP_ID,
-        relayUrls: this.activeRelays,
+        relayConfig: { urls: this.activeRelays },
+        rtcConfig,
+        use: [scale({ maxDirectPeers: MAX_PEERS_PER_SHARD })],
       },
       shardId
     );
 
-    const [rawSendBatch, rawOnBatch] = room.makeAction<DataPayload>('ev-batch');
-    const [rawSendNeg, rawOnNeg] = room.makeAction<DataPayload>('neg-sync');
+    const batchAction = room.makeAction<DataPayload>('ev-batch');
+    const negAction = room.makeAction<DataPayload>('neg-sync');
 
     const sendBatch = (payload: { events: NostrEvent[] }, targetPeer?: string) => {
-      void rawSendBatch(payload as unknown as DataPayload, targetPeer);
+      void batchAction
+        .send(payload as unknown as DataPayload, targetPeer ? { target: targetPeer } : undefined)
+        .catch(() => {});
     };
     const onBatch = (cb: (payload: { events: NostrEvent[] }, peerId: string) => void) => {
-      rawOnBatch((data, peerId) => cb(data as unknown as { events: NostrEvent[] }, peerId));
+      batchAction.onMessage((data, { peerId }) =>
+        cb(data as unknown as { events: NostrEvent[] }, peerId)
+      );
     };
     const sendNeg = (payload: NegentropyPayload, targetPeer?: string) => {
-      void rawSendNeg(payload as unknown as DataPayload, targetPeer);
+      void negAction
+        .send(payload as unknown as DataPayload, targetPeer ? { target: targetPeer } : undefined)
+        .catch(() => {});
     };
     const onNeg = (cb: (payload: NegentropyPayload, peerId: string) => void) => {
-      rawOnNeg((data, peerId) => cb(data as unknown as NegentropyPayload, peerId));
+      negAction.onMessage((data, { peerId }) => cb(data as unknown as NegentropyPayload, peerId));
     };
 
     this.rooms.set(shardId, room);
+    this.shardPeers.set(shardId, new Set());
     this.sendBatchMap.set(shardId, sendBatch);
     this.sendNegMap.set(shardId, sendNeg);
 
-    room.onPeerJoin(async (peerId) => {
+    room.onPeerJoin(async ({ peerId }) => {
       if (this.isPeerBanned(peerId)) {
-        this.closePeerConnection(peerId);
+        this.closePeerInShard(shardId, peerId);
         return;
       }
 
+      const shardSet = this.shardPeers.get(shardId);
+      if (!shardSet || shardSet.has(peerId)) return;
+
+      if (!shouldAcceptPeer(shardSet.size, this.peers.size, MAX_PEERS_PER_SHARD, MAX_TOTAL_PEERS)) {
+        this.recordShedPeer(shardId, peerId);
+        this.closePeerInShard(shardId, peerId);
+        return;
+      }
+
+      shardSet.add(peerId);
       this.peers.add(peerId);
       this.emitStatus();
 
@@ -252,7 +553,12 @@ class MeshController {
       const localItems = await db.events
         .where('created_at')
         .between(since, now + 300, true, true)
-        .filter((e) => e.kind !== 10000)
+        .filter(
+          (e) =>
+            e.kind !== 10000 &&
+            e.pubkey !== WELCOME_BOT_PUBKEY &&
+            getAuthorShard(e.pubkey) === shardId
+        )
         .toArray();
 
       const ranges = buildRanges(
@@ -264,11 +570,15 @@ class MeshController {
       sendNeg({ type: 'ranges', ranges }, peerId);
     });
 
-    room.onPeerLeave((peerId) => {
-      this.peers.delete(peerId);
-      // Prune per-peer counters to prevent unbounded memory growth
-      this.peerIngressCounts.delete(peerId);
-      this.peerNegCounts.delete(peerId);
+    room.onPeerLeave(({ peerId }) => {
+      this.shardPeers.get(shardId)?.delete(peerId);
+      if (!this.isPeerInAnyShard(peerId)) {
+        this.peers.delete(peerId);
+        // Prune per-peer counters to prevent unbounded memory growth
+        this.peerIngressCounts.delete(peerId);
+        this.peerNegCounts.delete(peerId);
+        this.offeredIdsByPeer.delete(peerId);
+      }
       this.emitStatus();
     });
 
@@ -320,7 +630,12 @@ class MeshController {
         const localItems = await db.events
           .where('created_at')
           .between(sliceMin, sliceMax, true, true)
-          .filter((e) => e.kind !== 10000)
+          .filter(
+            (e) =>
+              e.kind !== 10000 &&
+              e.pubkey !== WELCOME_BOT_PUBKEY &&
+              getAuthorShard(e.pubkey) === shardId
+          )
           .toArray();
 
         const { subRanges, localIdsToSend } = diffRanges(
@@ -334,6 +649,7 @@ class MeshController {
           sendNeg({ type: 'ranges', ranges: subRanges }, peerId);
         }
         if (localIdsToSend.length > 0) {
+          this.recordOfferedIds(peerId, localIdsToSend);
           sendNeg({ type: 'ids', ids: localIdsToSend }, peerId);
         }
       } else if (payload?.type === 'ids' && Array.isArray(payload.ids)) {
@@ -347,15 +663,26 @@ class MeshController {
           sendNeg({ type: 'want_ids', ids: missing }, peerId);
         }
       } else if (payload?.type === 'want_ids' && Array.isArray(payload.ids)) {
+        const offered = this.offeredIdsByPeer.get(peerId);
+        if (!offered || offered.size === 0) return;
+
         const safeIds = payload.ids
           .slice(0, 36)
-          .filter((id): id is string => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id));
+          .filter(
+            (id): id is string =>
+              typeof id === 'string' && /^[0-9a-f]{64}$/.test(id) && offered.has(id)
+          );
         if (safeIds.length === 0) return;
 
+        for (const id of safeIds) offered.delete(id);
+
         const found = await db.events.bulkGet(safeIds);
-        // Never serve private kind: 10000 mute lists to peers
+        // Never serve private kind: 10000 mute lists or local NPC guide to peers
         const wireEvents: NostrEvent[] = found
-          .filter((e): e is NonNullable<typeof e> => Boolean(e) && e!.kind !== 10000)
+          .filter(
+            (e): e is NonNullable<typeof e> =>
+              Boolean(e) && e!.kind !== 10000 && e!.pubkey !== WELCOME_BOT_PUBKEY
+          )
           .map(({ id, pubkey, created_at, kind, tags, content, sig }) => ({
             id,
             pubkey,
@@ -367,7 +694,9 @@ class MeshController {
           }));
 
         for (let i = 0; i < wireEvents.length; i += MAX_BATCH_EVENTS) {
-          sendBatch({ events: wireEvents.slice(i, i + MAX_BATCH_EVENTS) }, peerId);
+          const chunk = wireEvents.slice(i, i + MAX_BATCH_EVENTS);
+          if (!this.consumeGlobalEgress(chunk.length)) break;
+          sendBatch({ events: chunk }, peerId);
         }
       }
     });
@@ -435,21 +764,73 @@ class MeshController {
         if (oldest) this.bannedPeers.delete(oldest);
       }
       this.bannedPeers.set(peerId, bannedUntil);
+      for (const shardSet of this.shardPeers.values()) {
+        shardSet.delete(peerId);
+      }
       this.peers.delete(peerId);
+      this.offeredIdsByPeer.delete(peerId);
       this.closePeerConnection(peerId);
       this.emitStatus();
     }
   }
 
+  private recordOfferedIds(peerId: string, ids: string[]) {
+    let set = this.offeredIdsByPeer.get(peerId);
+    if (!set) {
+      set = new Set<string>();
+      this.offeredIdsByPeer.set(peerId, set);
+    }
+    for (const id of ids) {
+      if (set.size >= MAX_OFFERED_IDS_PER_PEER) {
+        const oldest = set.values().next().value;
+        if (oldest) set.delete(oldest);
+      }
+      set.add(id);
+    }
+  }
+
+  private consumeGlobalEgress(count: number): boolean {
+    const now = Date.now();
+    if (now - this.globalEgressWindow.windowStart >= 60_000) {
+      this.globalEgressWindow = { windowStart: now, count: 0 };
+    }
+    if (this.globalEgressWindow.count + count > MAX_GLOBAL_EGRESS_PER_MIN) {
+      return false;
+    }
+    this.globalEgressWindow.count += count;
+    return true;
+  }
+
   private gossipEvents(events: NostrEvent[], excludePeerId?: string) {
-    const publicEvents = events.filter((e) => e.kind !== 10000);
+    const publicEvents = events.filter(
+      (e) => e.kind !== 10000 && e.pubkey !== WELCOME_BOT_PUBKEY
+    );
     if (publicEvents.length === 0) return;
 
-    for (const [, sendBatch] of this.sendBatchMap) {
-      for (const peerId of this.peers) {
-        if (peerId === excludePeerId || this.isPeerBanned(peerId)) continue;
-        for (let i = 0; i < publicEvents.length; i += MAX_BATCH_EVENTS) {
-          sendBatch({ events: publicEvents.slice(i, i + MAX_BATCH_EVENTS) }, peerId);
+    const byShard = new Map<string, NostrEvent[]>();
+    for (const ev of publicEvents) {
+      const shardId = getAuthorShard(ev.pubkey);
+      const list = byShard.get(shardId);
+      if (list) list.push(ev);
+      else byShard.set(shardId, [ev]);
+    }
+
+    for (const [shardId, shardEvents] of byShard) {
+      const sendBatch = this.sendBatchMap.get(shardId);
+      const peersInShard = this.shardPeers.get(shardId);
+      if (!sendBatch || !peersInShard || peersInShard.size === 0) continue;
+
+      const targets = selectGossipTargets(
+        peersInShard,
+        GOSSIP_FANOUT,
+        excludePeerId,
+        (id) => this.isPeerBanned(id)
+      );
+      for (const peerId of targets) {
+        for (let i = 0; i < shardEvents.length; i += MAX_BATCH_EVENTS) {
+          const chunk = shardEvents.slice(i, i + MAX_BATCH_EVENTS);
+          if (!this.consumeGlobalEgress(chunk.length)) return;
+          sendBatch({ events: chunk }, peerId);
         }
       }
     }
@@ -488,6 +869,7 @@ class MeshController {
     if (signed.kind !== 10000) {
       if (this.isLeader) {
         this.gossipEvents([signed]);
+        void this.publishEventToRelays(signed);
       } else {
         this.channel.postMessage({ type: 'PUBLISH_EVENT_ID', eventId: signed.id } satisfies TabBroadcast);
       }
@@ -588,6 +970,10 @@ class MeshController {
       },
       identity
     );
+    if (this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
+      this.joinShard(getAuthorShard(targetPubkey));
+      this.emitStatus();
+    }
   }
 
   public async toggleFollow(
@@ -616,7 +1002,53 @@ class MeshController {
       identity
     );
 
+    if (!alreadyFollowing && this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
+      this.joinShard(getAuthorShard(targetPubkey));
+      this.emitStatus();
+    }
+
     return !alreadyFollowing;
+  }
+
+  /**
+   * Signs and broadcasts a kind: 3 follow list marking (or unmarking) `botPubkey`
+   * with the NIP-02 `"operator-of"` marker so peers can cryptographically verify
+   * the 2-way operator claim alongside the bot's kind: 0 `operator` field.
+   */
+  public async setBotOperatorClaim(
+    botPubkey: string,
+    claimed: boolean,
+    identity: ActiveIdentity
+  ): Promise<void> {
+    const existingEdges = await db.follows.where('follower').equals(identity.pubkey).toArray();
+    const hasEdge = existingEdges.some((e) => e.target === botPubkey);
+
+    const nextEdges = hasEdge
+      ? existingEdges.map((e) =>
+          e.target === botPubkey ? { ...e, marker: claimed ? 'operator-of' : undefined } : e
+        )
+      : claimed
+        ? [...existingEdges, { target: botPubkey, marker: 'operator-of' }]
+        : existingEdges;
+
+    const tags = nextEdges.map((e) =>
+      e.marker ? ['p', e.target, '', e.marker] : ['p', e.target]
+    );
+
+    await this.signAndBroadcast(
+      {
+        kind: 3,
+        created_at: Math.floor(Date.now() / 1000),
+        tags,
+        content: '',
+      },
+      identity
+    );
+
+    if (claimed && this.isLeader && botPubkey !== WELCOME_BOT_PUBKEY) {
+      void this.joinWotShards();
+      this.emitStatus();
+    }
   }
 
   public async publishReport(

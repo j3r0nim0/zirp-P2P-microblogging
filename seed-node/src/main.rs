@@ -8,6 +8,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use bech32::{FromBase32, ToBase32, Variant};
+use futures_util::{SinkExt, StreamExt};
 use k256::schnorr::SigningKey;
 use rand::RngCore;
 use regex::Regex;
@@ -15,12 +17,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
+    fs::{self, OpenOptions},
+    io::Write,
     net::SocketAddr,
+    path::Path,
     sync::{Arc, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{broadcast, RwLock, Semaphore};
-use tracing::info;
+use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
+use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
+use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
 const MAX_RAW_INPUT_BYTES: usize = 4096;
@@ -29,6 +35,7 @@ const MAX_POST_UTF8_BYTES: usize = 2000;
 const MAX_CACHED_EVENTS: usize = 10_000;
 const MAX_CONCURRENT_WS: usize = 32;
 const MAX_POST_BODY_BYTES: usize = 8 * 1024;
+const MAX_POSTS_PER_MIN: usize = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NostrEvent {
@@ -44,11 +51,56 @@ struct NostrEvent {
 #[derive(Debug, Deserialize)]
 struct BotPostRequest {
     content: String,
+    reply_to_id: Option<String>,
+    reply_to_pubkey: Option<String>,
+    mention_pubkey: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FollowRequest {
+    target_pubkey: String,
+    action: Option<String>,
+    marker: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileRequest {
+    name: Option<String>,
+    about: Option<String>,
+    operator: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LabelRequest {
+    target_pubkey: String,
+    label: String,
+    namespace: Option<String>,
+    reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct InfoResponse {
+    pubkey_hex: String,
+    npub: String,
+    cached_events: usize,
+    follows_count: usize,
+    invite_url: String,
+}
+
+#[derive(Debug, Serialize)]
+struct FollowEdgeDto {
+    pubkey: String,
+    marker: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct FollowsResponse {
+    follows: Vec<FollowEdgeDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,10 +113,97 @@ struct BotPostResponse {
 struct SeedState {
     signing_key: SigningKey,
     pubkey_hex: String,
+    npub: String,
     api_token: String,
     cache: RwLock<VecDeque<NostrEvent>>,
+    follows: RwLock<Vec<(String, Option<String>)>>,
     tx: broadcast::Sender<NostrEvent>,
     ws_semaphore: Arc<Semaphore>,
+    post_timestamps: Mutex<VecDeque<Instant>>,
+    listen_port: u16,
+}
+
+fn parse_signing_key(raw: &str) -> Result<SigningKey, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Signing key cannot be empty");
+    }
+
+    let bytes = if trimmed.to_ascii_lowercase().starts_with("nsec1") {
+        let (hrp, data, _variant) =
+            bech32::decode(trimmed).map_err(|_| "Invalid bech32 nsec key")?;
+        if hrp != "nsec" {
+            return Err("Invalid bech32 HRP (expected nsec)");
+        }
+        Vec::<u8>::from_base32(&data).map_err(|_| "Invalid base32 payload in nsec")?
+    } else {
+        hex::decode(trimmed).map_err(|_| "Invalid hex signing key")?
+    };
+
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "Signing key must be exactly 32 bytes")?;
+    SigningKey::from_bytes(&arr).map_err(|_| "Invalid secp256k1 scalar")
+}
+
+fn encode_npub(pubkey_bytes: &[u8]) -> Result<String, &'static str> {
+    bech32::encode("npub", pubkey_bytes.to_base32(), Variant::Bech32)
+        .map_err(|_| "Failed to encode npub")
+}
+
+fn encode_nsec(signing_key: &SigningKey) -> Result<String, &'static str> {
+    let bytes = signing_key.to_bytes();
+    bech32::encode("nsec", bytes.as_slice().to_base32(), Variant::Bech32)
+        .map_err(|_| "Failed to encode nsec")
+}
+
+fn load_or_create_signing_key_from(
+    env_nsec: Option<&str>,
+    key_file: &Path,
+) -> Result<(SigningKey, String), String> {
+    if let Some(raw) = env_nsec.map(str::trim).filter(|s| !s.is_empty()) {
+        let key = parse_signing_key(raw).map_err(|e| format!("Invalid SEED_NSEC: {e}"))?;
+        return Ok((key, "env:SEED_NSEC".to_string()));
+    }
+
+    if key_file.exists() {
+        let contents = fs::read_to_string(key_file)
+            .map_err(|e| format!("Failed to read keyfile {}: {e}", key_file.display()))?;
+        let key = parse_signing_key(&contents)
+            .map_err(|e| format!("Invalid keyfile {}: {e}", key_file.display()))?;
+        return Ok((key, format!("file:{}", key_file.display())));
+    }
+
+    if let Some(parent) = key_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
+    }
+
+    let key = SigningKey::random(&mut rand::rngs::OsRng);
+    let nsec = encode_nsec(&key).map_err(|e| e.to_string())?;
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(key_file)
+        .map_err(|e| format!("Failed to create keyfile {}: {e}", key_file.display()))?;
+    writeln!(file, "{nsec}")
+        .map_err(|e| format!("Failed to write keyfile {}: {e}", key_file.display()))?;
+
+    Ok((key, format!("created:{}", key_file.display())))
+}
+
+fn load_or_create_signing_key() -> Result<(SigningKey, String), String> {
+    let env_nsec = std::env::var("SEED_NSEC").ok();
+    let key_file_str =
+        std::env::var("SEED_KEY_FILE").unwrap_or_else(|_| "seed-node.key".to_string());
+    load_or_create_signing_key_from(env_nsec.as_deref(), Path::new(&key_file_str))
 }
 
 /// Constant-time byte comparison for Bearer token verification.
@@ -80,7 +219,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Rejects missing, duplicate, or non-localhost Host headers (blocks DNS rebinding).
-fn validate_local_host(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+fn validate_local_host(headers: &HeaderMap, port: u16) -> Result<(), (StatusCode, &'static str)> {
     let hosts: Vec<&str> = headers
         .get_all("host")
         .iter()
@@ -89,7 +228,9 @@ fn validate_local_host(headers: &HeaderMap) -> Result<(), (StatusCode, &'static 
     if hosts.len() != 1 {
         return Err((StatusCode::BAD_REQUEST, "Exactly one Host header is required"));
     }
-    if hosts[0] == "127.0.0.1:8787" || hosts[0] == "localhost:8787" {
+    let allowed_ip = format!("127.0.0.1:{port}");
+    let allowed_name = format!("localhost:{port}");
+    if hosts[0] == allowed_ip || hosts[0] == allowed_name {
         Ok(())
     } else {
         Err((StatusCode::FORBIDDEN, "Invalid Host header (localhost only)"))
@@ -97,8 +238,12 @@ fn validate_local_host(headers: &HeaderMap) -> Result<(), (StatusCode, &'static 
 }
 
 /// Requires `Authorization: Bearer <token>` plus strict localhost Host check.
-fn require_auth(headers: &HeaderMap, expected_token: &str) -> Result<(), (StatusCode, &'static str)> {
-    validate_local_host(headers)?;
+fn require_auth(
+    headers: &HeaderMap,
+    expected_token: &str,
+    port: u16,
+) -> Result<(), (StatusCode, &'static str)> {
+    validate_local_host(headers, port)?;
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -135,13 +280,14 @@ fn has_forbidden_control_chars(s: &str) -> bool {
                 | '\u{000C}'
                 | '\u{000E}'..='\u{001F}'
                 | '\u{007F}'..='\u{009F}'
-                | '\u{200B}'
-                | '\u{200C}'
-                | '\u{200E}'
-                | '\u{200F}'
+                | '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
         )
     })
 }
@@ -151,7 +297,8 @@ fn sanitize_text(raw: &str) -> Result<String, &'static str> {
     if raw.len() > MAX_RAW_INPUT_BYTES {
         return Err("Raw input exceeds 4096 byte limit");
     }
-    let normalized: String = raw.nfkc().collect::<String>().trim().to_string();
+    let unix_lines = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized: String = unix_lines.nfkc().collect::<String>().trim().to_string();
     if normalized.is_empty() {
         return Err("Post cannot be empty");
     }
@@ -172,15 +319,18 @@ fn sanitize_text(raw: &str) -> Result<String, &'static str> {
     Ok(normalized)
 }
 
-/// Signs a spec-compliant Nostr NIP-01 `kind: 1` bot event using BIP-340 `sign_raw`
+/// Signs a spec-compliant Nostr NIP-01 event using BIP-340 `sign_raw`
 /// (signs the raw 32-byte SHA-256 event ID directly without double-hashing).
-fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'static str> {
+fn sign_nostr_event(
+    state: &SeedState,
+    kind: u16,
+    tags: Vec<Vec<String>>,
+    content: String,
+) -> Result<NostrEvent, &'static str> {
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let kind: u16 = 1;
-    let tags = vec![vec!["bot".to_string(), "true".to_string()]];
 
     let serialized = serde_json::to_string(&(0u8, &state.pubkey_hex, created_at, kind, &tags, &content))
         .map_err(|_| "Failed to serialize NIP-01 event")?;
@@ -207,11 +357,264 @@ fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'st
     })
 }
 
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+fn sign_bot_event_with_tags(
+    state: &SeedState,
+    content: String,
+    reply_to_id: Option<&str>,
+    reply_to_pubkey: Option<&str>,
+    mention_pubkey: Option<&str>,
+) -> Result<NostrEvent, &'static str> {
+    let mut tags = vec![
+        vec!["bot".to_string(), "true".to_string()],
+        vec!["t".to_string(), "tweeter-bot".to_string()],
+    ];
+
+    if let Some(eid) = reply_to_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = eid.to_ascii_lowercase();
+        if !is_hex64(&lower) {
+            return Err("reply_to_id must be a 64-char hex event id");
+        }
+        tags.push(vec!["e".to_string(), lower, String::new(), "reply".to_string()]);
+    }
+
+    let mut seen_p: Vec<String> = Vec::new();
+    for raw_pk in [reply_to_pubkey, mention_pubkey].into_iter().flatten() {
+        let trimmed = raw_pk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let hex_pk = parse_pubkey_hex(trimmed)?;
+        if !seen_p.contains(&hex_pk) {
+            seen_p.push(hex_pk.clone());
+            tags.push(vec!["p".to_string(), hex_pk]);
+        }
+    }
+
+    sign_nostr_event(state, 1, tags, content)
+}
+
+fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'static str> {
+    sign_bot_event_with_tags(state, content, None, None, None)
+}
+
+fn sign_follow_list_event(
+    state: &SeedState,
+    follows: &[(String, Option<String>)],
+) -> Result<NostrEvent, &'static str> {
+    let tags = follows
+        .iter()
+        .map(|(pk, marker)| match marker {
+            Some(m) => vec!["p".to_string(), pk.clone(), String::new(), m.clone()],
+            None => vec!["p".to_string(), pk.clone()],
+        })
+        .collect();
+    sign_nostr_event(state, 3, tags, String::new())
+}
+
+fn is_valid_label_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn sign_mod_label_event(
+    state: &SeedState,
+    target_pubkey: String,
+    label: String,
+    namespace: String,
+    reason: String,
+) -> Result<NostrEvent, &'static str> {
+    let target = target_pubkey.trim().to_ascii_lowercase();
+    if target.len() != 64 || !target.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
+        return Err("target_pubkey must be a 64-char hex pubkey");
+    }
+    let clean_label = label.trim().to_string();
+    let clean_ns = namespace.trim().to_string();
+    if !is_valid_label_token(&clean_label) || !is_valid_label_token(&clean_ns) {
+        return Err("label and namespace must be 1..=40 alphanumeric, - or _ characters");
+    }
+    let clean_reason = if reason.trim().is_empty() {
+        String::new()
+    } else {
+        sanitize_text(&reason)?
+    };
+
+    sign_nostr_event(
+        state,
+        1985,
+        vec![
+            vec!["L".to_string(), clean_ns.clone()],
+            vec!["l".to_string(), clean_label, clean_ns],
+            vec!["p".to_string(), target],
+        ],
+        clean_reason,
+    )
+}
+
+fn parse_pubkey_hex(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Public key cannot be empty");
+    }
+
+    let bytes = if trimmed.to_ascii_lowercase().starts_with("npub1") {
+        let (hrp, data, _variant) =
+            bech32::decode(trimmed).map_err(|_| "Invalid bech32 npub key")?;
+        if hrp != "npub" {
+            return Err("Invalid bech32 HRP (expected npub)");
+        }
+        Vec::<u8>::from_base32(&data).map_err(|_| "Invalid base32 payload in npub")?
+    } else {
+        hex::decode(trimmed).map_err(|_| "Invalid hex public key")?
+    };
+
+    if bytes.len() != 32 {
+        return Err("Public key must be exactly 32 bytes");
+    }
+
+    Ok(hex::encode(bytes))
+}
+
+fn build_bot_profile_event_with_overrides(
+    state: &SeedState,
+    name_override: Option<&str>,
+    about_override: Option<&str>,
+    operator_raw: Option<&str>,
+) -> Result<NostrEvent, &'static str> {
+    let raw_name = name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::env::var("SEED_BOT_NAME").unwrap_or_else(|_| "TweeterSeedBot".to_string())
+        });
+    let raw_about = about_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::env::var("SEED_BOT_ABOUT")
+                .unwrap_or_else(|_| "Automated plain-text feed from a Project Tweeter seed node.".to_string())
+        });
+    let name = sanitize_text(&raw_name).unwrap_or_else(|_| "TweeterSeedBot".to_string());
+    let about = sanitize_text(&raw_about)
+        .unwrap_or_else(|_| "Automated plain-text feed.".to_string());
+
+    let mut meta = serde_json::Map::new();
+    meta.insert("name".to_string(), serde_json::Value::String(name));
+    meta.insert("about".to_string(), serde_json::Value::String(about));
+    meta.insert("bot".to_string(), serde_json::Value::Bool(true));
+
+    if let Some(op_raw) = operator_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        match parse_pubkey_hex(op_raw) {
+            Ok(op_hex) => {
+                meta.insert("operator".to_string(), serde_json::Value::String(op_hex));
+            }
+            Err(err) => {
+                warn!("Ignoring invalid SEED_BOT_OPERATOR: {err}");
+            }
+        }
+    }
+
+    let content = serde_json::Value::Object(meta).to_string();
+
+    sign_nostr_event(
+        state,
+        0,
+        vec![
+            vec!["bot".to_string(), "true".to_string()],
+            vec!["t".to_string(), "tweeter-bot".to_string()],
+        ],
+        content,
+    )
+}
+
+fn build_bot_profile_event_with_operator(
+    state: &SeedState,
+    operator_raw: Option<&str>,
+) -> Result<NostrEvent, &'static str> {
+    build_bot_profile_event_with_overrides(state, None, None, operator_raw)
+}
+
+fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str> {
+    let operator_raw = std::env::var("SEED_BOT_OPERATOR").ok();
+    build_bot_profile_event_with_operator(state, operator_raw.as_deref())
+}
+
+async fn relay_publisher_loop(
+    relay_url: String,
+    profile_event: NostrEvent,
+    mut rx: broadcast::Receiver<NostrEvent>,
+) {
+    loop {
+        match tokio_tungstenite::connect_async(&relay_url).await {
+            Ok((ws, _)) => {
+                info!("Connected to Nostr relay {relay_url}");
+                let (mut write, mut read) = ws.split();
+                if let Ok(msg) = serde_json::to_string(&serde_json::json!(["EVENT", profile_event])) {
+                    if write.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                }
+                loop {
+                    tokio::select! {
+                        recv_res = rx.recv() => {
+                            match recv_res {
+                                Ok(ev) => {
+                                    if let Ok(msg) = serde_json::to_string(&serde_json::json!(["EVENT", ev])) {
+                                        if write.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => return,
+                            }
+                        }
+                        frame = read.next() => {
+                            match frame {
+                                Some(Ok(TungsteniteMessage::Text(txt))) => {
+                                    let safe: String = txt
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(240)
+                                        .collect();
+                                    info!("Relay {relay_url} <- {safe}");
+                                }
+                                Some(Ok(TungsteniteMessage::Ping(payload))) => {
+                                    if write.send(TungsteniteMessage::Pong(payload)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(TungsteniteMessage::Close(_))) | Some(Err(_)) | None => {
+                                    warn!("Relay {relay_url} disconnected");
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warn!("Relay {relay_url} connection failed: {err}");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
 async fn dashboard(
     headers: HeaderMap,
     State(state): State<Arc<SeedState>>,
 ) -> Result<Html<String>, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
+    require_auth(&headers, &state.api_token, state.listen_port)?;
     let count = state.cache.read().await.len();
     let html = format!(
         r#"<!doctype html>
@@ -230,42 +633,87 @@ async fn dashboard(
   <h1>Tweeter Hybrid Seed Node</h1>
   <div class="card">
     <p><strong>Status:</strong> Running (localhost-only API)</p>
+    <p><strong>Bot npub:</strong> <code>{}</code></p>
     <p><strong>Bot Pubkey:</strong> <code>{}</code></p>
     <p><strong>Cached Events:</strong> {} / {}</p>
     <p><strong>Endpoints:</strong> <code>GET /health</code>, <code>GET /events</code>, <code>POST /post</code> (Bearer auth), <code>GET /ws</code> (Bearer auth)</p>
   </div>
 </body>
 </html>"#,
-        state.pubkey_hex, count, MAX_CACHED_EVENTS
+        state.npub, state.pubkey_hex, count, MAX_CACHED_EVENTS
     );
     Ok(Html(html))
 }
 
-async fn health(headers: HeaderMap) -> Result<Json<HealthResponse>, (StatusCode, &'static str)> {
-    validate_local_host(&headers)?;
+async fn health(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+) -> Result<Json<HealthResponse>, (StatusCode, &'static str)> {
+    validate_local_host(&headers, state.listen_port)?;
     Ok(Json(HealthResponse { status: "ok" }))
+}
+
+async fn info_endpoint(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+) -> Result<Json<InfoResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    let cached_events = state.cache.read().await.len();
+    let follows_count = state.follows.read().await.len();
+    let invite_url = format!("https://tweeter.kabam.io/?follow={}", state.npub);
+    Ok(Json(InfoResponse {
+        pubkey_hex: state.pubkey_hex.clone(),
+        npub: state.npub.clone(),
+        cached_events,
+        follows_count,
+        invite_url,
+    }))
+}
+
+async fn list_follows(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+) -> Result<Json<FollowsResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    let follows = state.follows.read().await;
+    let dto = follows
+        .iter()
+        .map(|(pubkey, marker)| FollowEdgeDto {
+            pubkey: pubkey.clone(),
+            marker: marker.clone(),
+        })
+        .collect();
+    Ok(Json(FollowsResponse { follows: dto }))
 }
 
 async fn list_events(
     headers: HeaderMap,
     State(state): State<Arc<SeedState>>,
 ) -> Result<Json<Vec<NostrEvent>>, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
+    require_auth(&headers, &state.api_token, state.listen_port)?;
     let cache = state.cache.read().await;
     let items: Vec<NostrEvent> = cache.iter().rev().take(100).cloned().collect();
     Ok(Json(items))
 }
 
-async fn publish_bot_post(
-    headers: HeaderMap,
-    State(state): State<Arc<SeedState>>,
-    Json(payload): Json<BotPostRequest>,
-) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
-    let clean = sanitize_text(&payload.content).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let event = sign_bot_event(&state, clean)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+async fn check_post_rate_limit(state: &SeedState) -> Result<(), (StatusCode, &'static str)> {
+    let mut times = state.post_timestamps.lock().await;
+    let now = Instant::now();
+    while let Some(&front) = times.front() {
+        if now.duration_since(front) >= Duration::from_secs(60) {
+            times.pop_front();
+        } else {
+            break;
+        }
+    }
+    if times.len() >= MAX_POSTS_PER_MIN {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded (max 30 posts/min)"));
+    }
+    times.push_back(now);
+    Ok(())
+}
 
+async fn cache_and_broadcast(state: &SeedState, event: NostrEvent) -> Json<BotPostResponse> {
     let cached_events = {
         let mut cache = state.cache.write().await;
         if cache.len() >= MAX_CACHED_EVENTS {
@@ -277,11 +725,115 @@ async fn publish_bot_post(
 
     let _ = state.tx.send(event.clone());
 
-    Ok(Json(BotPostResponse {
+    Json(BotPostResponse {
         accepted: true,
         event,
         cached_events,
-    }))
+    })
+}
+
+async fn publish_bot_post(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+    Json(payload): Json<BotPostRequest>,
+) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    check_post_rate_limit(&state).await?;
+    let clean = sanitize_text(&payload.content).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let event = sign_bot_event_with_tags(
+        &state,
+        clean,
+        payload.reply_to_id.as_deref(),
+        payload.reply_to_pubkey.as_deref(),
+        payload.mention_pubkey.as_deref(),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    Ok(cache_and_broadcast(&state, event).await)
+}
+
+async fn update_follows(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+    Json(payload): Json<FollowRequest>,
+) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    check_post_rate_limit(&state).await?;
+
+    let target_hex =
+        parse_pubkey_hex(&payload.target_pubkey).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let action = payload.action.as_deref().unwrap_or("follow").trim();
+    if action != "follow" && action != "unfollow" {
+        return Err((StatusCode::BAD_REQUEST, "action must be 'follow' or 'unfollow'"));
+    }
+
+    let marker = match payload.marker.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("operator-of") => Some("operator-of".to_string()),
+        Some(_) => return Err((StatusCode::BAD_REQUEST, "Unsupported marker (only operator-of is allowed)")),
+        None => None,
+    };
+
+    let snapshot = {
+        let mut guard = state.follows.write().await;
+        if action == "unfollow" {
+            guard.retain(|(pk, _)| pk != &target_hex);
+        } else if let Some(existing) = guard.iter_mut().find(|(pk, _)| pk == &target_hex) {
+            existing.1 = marker;
+        } else {
+            guard.push((target_hex, marker));
+        }
+        guard.clone()
+    };
+
+    let event = sign_follow_list_event(&state, &snapshot)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(cache_and_broadcast(&state, event).await)
+}
+
+async fn broadcast_profile(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+    Json(payload): Json<ProfileRequest>,
+) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    check_post_rate_limit(&state).await?;
+
+    let env_operator = std::env::var("SEED_BOT_OPERATOR").ok();
+    let op_raw = payload
+        .operator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_operator.as_deref());
+
+    if let Some(op) = op_raw {
+        parse_pubkey_hex(op).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
+
+    let event = build_bot_profile_event_with_overrides(
+        &state,
+        payload.name.as_deref(),
+        payload.about.as_deref(),
+        op_raw,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    Ok(cache_and_broadcast(&state, event).await)
+}
+
+async fn publish_mod_label(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+    Json(payload): Json<LabelRequest>,
+) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    check_post_rate_limit(&state).await?;
+    let namespace = payload.namespace.unwrap_or_else(|| "moderation".to_string());
+    let reason = payload.reason.unwrap_or_default();
+    let event = sign_mod_label_event(&state, payload.target_pubkey, payload.label, namespace, reason)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    Ok(cache_and_broadcast(&state, event).await)
 }
 
 async fn ws_events(
@@ -289,10 +841,11 @@ async fn ws_events(
     ws: WebSocketUpgrade,
     State(state): State<Arc<SeedState>>,
 ) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
-    require_auth(&headers, &state.api_token)?;
+    require_auth(&headers, &state.api_token, state.listen_port)?;
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let host_part = origin.split("://").nth(1).unwrap_or("");
-        if !host_part.starts_with("127.0.0.1:") && !host_part.starts_with("localhost:") {
+        let allowed_ip = format!("http://127.0.0.1:{}", state.listen_port);
+        let allowed_name = format!("http://localhost:{}", state.listen_port);
+        if origin.contains('@') || (origin != allowed_ip && origin != allowed_name) {
             return Err((StatusCode::FORBIDDEN, "Invalid WebSocket Origin"));
         }
     }
@@ -346,10 +899,14 @@ async fn handle_ws(
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // Generate or load secp256k1 signing key
-    let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
-    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    // Load persistent secp256k1 signing key from SEED_NSEC or SEED_KEY_FILE
+    let (signing_key, key_source) =
+        load_or_create_signing_key().expect("Failed to load or create seed signing key");
+    let pubkey_bytes = signing_key.verifying_key().to_bytes();
+    let pubkey_hex = hex::encode(pubkey_bytes);
+    let npub = encode_npub(&pubkey_bytes).unwrap_or_default();
 
     // Generate random 32-byte Bearer token unless SEED_API_TOKEN is explicitly provided
     let api_token = std::env::var("SEED_API_TOKEN").unwrap_or_else(|_| {
@@ -358,33 +915,74 @@ async fn main() {
         hex::encode(bytes)
     });
 
+    let listen_addr =
+        std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
+    let addr: SocketAddr = listen_addr.parse().expect("Invalid LISTEN_ADDR socket address");
+
     let (tx, _) = broadcast::channel(256);
     let state = Arc::new(SeedState {
         signing_key,
         pubkey_hex: pubkey_hex.clone(),
+        npub: npub.clone(),
         api_token: api_token.clone(),
         cache: RwLock::new(VecDeque::with_capacity(1024)),
+        follows: RwLock::new(Vec::new()),
         tx,
         ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
+        post_timestamps: Mutex::new(VecDeque::with_capacity(MAX_POSTS_PER_MIN)),
+        listen_port: addr.port(),
     });
+
+    if let Ok(profile_ev) = build_bot_profile_event(&state) {
+        {
+            let mut cache = state.cache.write().await;
+            cache.push_back(profile_ev.clone());
+        }
+        let relays_raw = std::env::var("SEED_RELAYS").unwrap_or_default();
+        for relay in relays_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|r| {
+                r.starts_with("wss://")
+                    || r.starts_with("ws://127.0.0.1")
+                    || r.starts_with("ws://localhost")
+            })
+        {
+            let rx = state.tx.subscribe();
+            tokio::spawn(relay_publisher_loop(relay.to_string(), profile_ev.clone(), rx));
+        }
+    }
 
     let app = Router::new()
         .route("/", get(dashboard))
         .route("/health", get(health))
+        .route("/info", get(info_endpoint))
+        .route("/follows", get(list_follows))
         .route("/events", get(list_events))
         .route(
             "/post",
             post(publish_bot_post).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
         )
+        .route(
+            "/follow",
+            post(update_follows).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
+        )
+        .route(
+            "/profile",
+            post(broadcast_profile).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
+        )
+        .route(
+            "/label",
+            post(publish_mod_label).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
+        )
         .route("/ws", get(ws_events))
         .with_state(state);
 
-    let listen_addr =
-        std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
-    let addr: SocketAddr = listen_addr.parse().expect("Invalid LISTEN_ADDR socket address");
     let token_fingerprint = hex::encode(Sha256::digest(api_token.as_bytes()));
     info!("Hybrid Seed Node listening on {addr}");
     info!("Bot Pubkey (secp256k1): {pubkey_hex}");
+    info!("Bot npub: {npub}");
+    info!("Key source: {key_source}");
     info!("Local API Bearer Token SHA-256 prefix: {}", &token_fingerprint[..8]);
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
@@ -398,15 +996,21 @@ mod tests {
 
     fn test_state() -> SeedState {
         let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
-        let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let pubkey_bytes = signing_key.verifying_key().to_bytes();
+        let pubkey_hex = hex::encode(pubkey_bytes);
+        let npub = encode_npub(&pubkey_bytes).unwrap();
         let (tx, _) = broadcast::channel(16);
         SeedState {
             signing_key,
             pubkey_hex,
+            npub,
             api_token: "test-token-123".to_string(),
             cache: RwLock::new(VecDeque::new()),
+            follows: RwLock::new(Vec::new()),
             tx,
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
+            post_timestamps: Mutex::new(VecDeque::new()),
+            listen_port: 8787,
         }
     }
 
@@ -431,6 +1035,8 @@ mod tests {
         assert!(sanitize_text("go to mysite [dot] com").is_err());
         assert!(sanitize_text("hidden\u{200B}zero-width").is_err());
         assert!(sanitize_text("spoof\u{202E}bidi").is_err());
+        assert!(sanitize_text("join\u{2060}hidden").is_err());
+        assert!(sanitize_text("tag\u{E0001}hidden").is_err());
     }
 
     #[test]
@@ -439,27 +1045,218 @@ mod tests {
         let ev = sign_bot_event(&state, "Market update: calm waters.".to_string()).unwrap();
         assert_eq!(ev.kind, 1);
         assert_eq!(ev.pubkey, state.pubkey_hex);
-        assert_eq!(ev.tags, vec![vec!["bot".to_string(), "true".to_string()]]);
+        assert_eq!(
+            ev.tags,
+            vec![
+                vec!["bot".to_string(), "true".to_string()],
+                vec!["t".to_string(), "tweeter-bot".to_string()],
+            ]
+        );
 
         let id_bytes = hex::decode(&ev.id).unwrap();
         let sig_bytes = hex::decode(&ev.sig).unwrap();
         let sig = Signature::try_from(sig_bytes.as_slice()).unwrap();
         let vk = VerifyingKey::from_bytes(&hex::decode(&ev.pubkey).unwrap()).unwrap();
         assert!(vk.verify_raw(&id_bytes, &sig).is_ok());
+
+        let prof = build_bot_profile_event(&state).unwrap();
+        assert_eq!(prof.kind, 0);
+        let parsed: serde_json::Value = serde_json::from_str(&prof.content).unwrap();
+        assert_eq!(parsed["bot"], true);
+    }
+
+    #[test]
+    fn sign_mod_label_produces_valid_nip32_kind_1985() {
+        let state = test_state();
+        let target = "11".repeat(32);
+        let ev = sign_mod_label_event(
+            &state,
+            target.clone(),
+            "spam".to_string(),
+            "moderation".to_string(),
+            "Confirmed spam flood".to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(ev.kind, 1985);
+        assert_eq!(
+            ev.tags,
+            vec![
+                vec!["L".to_string(), "moderation".to_string()],
+                vec!["l".to_string(), "spam".to_string(), "moderation".to_string()],
+                vec!["p".to_string(), target],
+            ]
+        );
+
+        let id_bytes = hex::decode(&ev.id).unwrap();
+        let sig_bytes = hex::decode(&ev.sig).unwrap();
+        let sig = Signature::try_from(sig_bytes.as_slice()).unwrap();
+        let vk = VerifyingKey::from_bytes(&hex::decode(&ev.pubkey).unwrap()).unwrap();
+        assert!(vk.verify_raw(&id_bytes, &sig).is_ok());
+
+        assert!(sign_mod_label_event(
+            &state,
+            "not-hex".to_string(),
+            "spam".to_string(),
+            "moderation".to_string(),
+            String::new()
+        )
+        .is_err());
     }
 
     #[test]
     fn validate_local_host_enforces_single_localhost_header() {
         let mut headers = HeaderMap::new();
-        assert!(validate_local_host(&headers).is_err());
+        assert!(validate_local_host(&headers, 8787).is_err());
 
         headers.insert("host", "evil.example:8787".parse().unwrap());
-        assert!(validate_local_host(&headers).is_err());
+        assert!(validate_local_host(&headers, 8787).is_err());
 
         headers.insert("host", "127.0.0.1:8787".parse().unwrap());
-        assert!(validate_local_host(&headers).is_ok());
+        assert!(validate_local_host(&headers, 8787).is_ok());
 
         headers.append("host", "localhost:8787".parse().unwrap());
-        assert!(validate_local_host(&headers).is_err());
+        assert!(validate_local_host(&headers, 8787).is_err());
+    }
+
+    #[test]
+    fn parse_signing_key_and_npub_round_trip() {
+        let original = SigningKey::random(&mut rand::rngs::OsRng);
+        let original_pubkey = hex::encode(original.verifying_key().to_bytes());
+        let hex_secret = hex::encode(original.to_bytes());
+        let nsec_secret = encode_nsec(&original).unwrap();
+        assert!(nsec_secret.starts_with("nsec1"));
+
+        let parsed_hex = parse_signing_key(&hex_secret).unwrap();
+        let parsed_nsec = parse_signing_key(&format!("  {nsec_secret}\n")).unwrap();
+        assert_eq!(hex::encode(parsed_hex.verifying_key().to_bytes()), original_pubkey);
+        assert_eq!(hex::encode(parsed_nsec.verifying_key().to_bytes()), original_pubkey);
+
+        let npub = encode_npub(&original.verifying_key().to_bytes()).unwrap();
+        assert!(npub.starts_with("npub1"));
+        let (hrp, data, _) = bech32::decode(&npub).unwrap();
+        assert_eq!(hrp, "npub");
+        assert_eq!(hex::encode(Vec::<u8>::from_base32(&data).unwrap()), original_pubkey);
+
+        assert!(parse_signing_key("").is_err());
+        assert!(parse_signing_key("not-a-valid-key").is_err());
+        assert!(parse_signing_key(&npub).is_err());
+    }
+
+    #[test]
+    fn keyfile_persistence_creates_0600_file_and_reloads_same_pubkey() {
+        let mut nonce = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let temp_path = std::env::temp_dir().join(format!(
+            "tweeter-seed-keytest-{}.key",
+            hex::encode(nonce)
+        ));
+        let _ = fs::remove_file(&temp_path);
+
+        let (k1, src1) = load_or_create_signing_key_from(None, &temp_path).unwrap();
+        assert!(src1.starts_with("created:"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&temp_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let (k2, src2) = load_or_create_signing_key_from(None, &temp_path).unwrap();
+        assert!(src2.starts_with("file:"));
+        assert_eq!(
+            hex::encode(k1.verifying_key().to_bytes()),
+            hex::encode(k2.verifying_key().to_bytes())
+        );
+
+        let env_key = SigningKey::random(&mut rand::rngs::OsRng);
+        let env_nsec = encode_nsec(&env_key).unwrap();
+        let (k3, src3) = load_or_create_signing_key_from(Some(&env_nsec), &temp_path).unwrap();
+        assert_eq!(src3, "env:SEED_NSEC");
+        assert_eq!(
+            hex::encode(k3.verifying_key().to_bytes()),
+            hex::encode(env_key.verifying_key().to_bytes())
+        );
+
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn parse_pubkey_hex_and_bot_operator_profile_metadata() {
+        let op = SigningKey::random(&mut rand::rngs::OsRng);
+        let op_bytes = op.verifying_key().to_bytes();
+        let op_hex = hex::encode(op_bytes);
+        let op_npub = encode_npub(&op_bytes).unwrap();
+        let op_nsec = encode_nsec(&op).unwrap();
+
+        assert_eq!(parse_pubkey_hex(&op_hex.to_uppercase()).unwrap(), op_hex);
+        assert_eq!(parse_pubkey_hex(&format!("  {op_npub}\n")).unwrap(), op_hex);
+        assert!(parse_pubkey_hex("").is_err());
+        assert!(parse_pubkey_hex("not-hex").is_err());
+        assert!(parse_pubkey_hex(&op_nsec).is_err());
+
+        let state = test_state();
+        let ev = build_bot_profile_event_with_operator(&state, Some(&op_npub)).unwrap();
+        assert_eq!(ev.kind, 0);
+        let parsed: serde_json::Value = serde_json::from_str(&ev.content).unwrap();
+        assert_eq!(parsed["bot"], true);
+        assert_eq!(parsed["operator"], op_hex);
+    }
+
+    #[test]
+    fn sign_bot_event_with_reply_and_follow_list_produce_valid_nip_tags() {
+        let state = test_state();
+        let friend = SigningKey::random(&mut rand::rngs::OsRng);
+        let friend_bytes = friend.verifying_key().to_bytes();
+        let friend_hex = hex::encode(friend_bytes);
+        let friend_npub = encode_npub(&friend_bytes).unwrap();
+        let parent_id = "ab".repeat(32);
+
+        let reply_ev = sign_bot_event_with_tags(
+            &state,
+            "Replying via MCP!".to_string(),
+            Some(&parent_id),
+            Some(&friend_npub),
+            None,
+        )
+        .unwrap();
+        assert_eq!(reply_ev.kind, 1);
+        assert!(reply_ev.tags.contains(&vec![
+            "e".to_string(),
+            parent_id,
+            String::new(),
+            "reply".to_string()
+        ]));
+        assert!(reply_ev.tags.contains(&vec!["p".to_string(), friend_hex.clone()]));
+
+        assert!(sign_bot_event_with_tags(
+            &state,
+            "Bad id".to_string(),
+            Some("not-hex"),
+            None,
+            None
+        )
+        .is_err());
+
+        let follow_ev =
+            sign_follow_list_event(&state, &[(friend_hex.clone(), Some("operator-of".to_string()))])
+                .unwrap();
+        assert_eq!(follow_ev.kind, 3);
+        assert_eq!(
+            follow_ev.tags,
+            vec![vec![
+                "p".to_string(),
+                friend_hex,
+                String::new(),
+                "operator-of".to_string()
+            ]]
+        );
+
+        let id_bytes = hex::decode(&follow_ev.id).unwrap();
+        let sig_bytes = hex::decode(&follow_ev.sig).unwrap();
+        let sig = Signature::try_from(sig_bytes.as_slice()).unwrap();
+        let vk = VerifyingKey::from_bytes(&hex::decode(&follow_ev.pubkey).unwrap()).unwrap();
+        assert!(vk.verify_raw(&id_bytes, &sig).is_ok());
     }
 }

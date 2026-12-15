@@ -2,6 +2,25 @@ import { describe, it, expect } from 'vitest';
 import { sanitizePostText, validateEventEnvelope } from '../sanitizer';
 import { countLeadingZeroBits, mineNip13Nonce } from '../pow';
 import { computeFingerprint, buildRanges, diffRanges } from '../negentropy';
+import {
+  APAC_BACKUP_ICE_SERVERS_TEXT,
+  DEFAULT_ICE_SERVERS,
+  DEFAULT_SHARD_COUNT,
+  buildRelaySyncFilters,
+  getAuthorShard,
+  parseIceServersInput,
+} from '../shards';
+import { DEFAULT_SETTINGS } from '../../types/nostr';
+import {
+  GOSSIP_FANOUT,
+  MAX_ACTIVE_SHARDS,
+  MAX_PEERS_PER_SHARD,
+  MAX_TOTAL_PEERS,
+  selectGossipTargets,
+  selectPriorityShards,
+  shouldAcceptPeer,
+} from '../overlay';
+import { formatHandle, shortKey } from '../handles';
 import type { NostrEvent } from '../../types/nostr';
 
 function createValidEnvelope(overrides: Partial<NostrEvent> = {}): NostrEvent {
@@ -61,6 +80,17 @@ describe('sanitizer: validateEventEnvelope', () => {
       content: JSON.stringify({ name: 'alice', about: 'P2P builder' }),
     });
     expect(validateEventEnvelope(metadataEvent).ok).toBe(true);
+
+    const modLabelEvent = createValidEnvelope({
+      kind: 1985,
+      tags: [
+        ['L', 'moderation'],
+        ['l', 'spam', 'moderation'],
+        ['p', 'c'.repeat(64)],
+      ],
+      content: 'Confirmed spam flood',
+    });
+    expect(validateEventEnvelope(modLabelEvent).ok).toBe(true);
   });
 
   it('rejects unknown event kinds, oversized tags, future timestamps, and invalid kind: 0 JSON', () => {
@@ -72,6 +102,9 @@ describe('sanitizer: validateEventEnvelope', () => {
 
     const futureTs = Math.floor(Date.now() / 1000) + 5 * 60 + 15;
     expect(validateEventEnvelope(createValidEnvelope({ created_at: futureTs })).ok).toBe(false);
+
+    const staleTs = Math.floor(Date.now() / 1000) - 31 * 86400;
+    expect(validateEventEnvelope(createValidEnvelope({ created_at: staleTs })).ok).toBe(false);
 
     expect(
       validateEventEnvelope(createValidEnvelope({ kind: 0, content: '{malformed json' })).ok
@@ -139,5 +172,164 @@ describe('negentropy: computeFingerprint, buildRanges & diffRanges', () => {
 
     const diff = diffRanges(localItems, remoteRanges);
     expect(diff.localIdsToSend).toContain(e2.id);
+  });
+});
+
+describe('shards: parseIceServersInput', () => {
+  it('parses STUN and authenticated TURN entries and ignores comments/invalid lines', () => {
+    const parsed = parseIceServersInput(`
+      # Primary regional STUN
+      stun:stun.cloudflare.com:3478
+      turns:turn.example.com:443 | alice | s3cr3t
+      http://not-an-ice-url.example
+    `);
+
+    expect(parsed).toEqual([
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'turns:turn.example.com:443', username: 'alice', credential: 's3cr3t' },
+    ]);
+  });
+
+  it('falls back to DEFAULT_ICE_SERVERS when input is empty or invalid', () => {
+    expect(parseIceServersInput('')).toEqual(DEFAULT_ICE_SERVERS);
+    expect(parseIceServersInput('https://bad.example')).toEqual(DEFAULT_ICE_SERVERS);
+  });
+
+  it('parses APAC_BACKUP_ICE_SERVERS_TEXT into 4 backup STUN entries', () => {
+    const parsed = parseIceServersInput(APAC_BACKUP_ICE_SERVERS_TEXT);
+    expect(parsed).toEqual([
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun.nextcloud.com:443' },
+      { urls: 'stun:stun.miwifi.com:3478' },
+      { urls: 'stun:stun.qq.com:3478' },
+    ]);
+  });
+});
+
+describe('handles: formatHandle', () => {
+  const pubkey = 'a'.repeat(58) + '073f74';
+
+  it('appends the verified last 6 pubkey chars and strips spoofed suffixes', () => {
+    expect(formatHandle('alice', pubkey)).toBe('alice_073f74');
+    expect(formatHandle('alice_deadbe', pubkey)).toBe('alice_073f74');
+  });
+
+  it('falls back to shortKey when display name is blank', () => {
+    expect(formatHandle(undefined, pubkey)).toBe(shortKey(pubkey));
+    expect(formatHandle('   ', pubkey)).toBe(shortKey(pubkey));
+  });
+});
+
+describe('overlay: bounded-degree scaling', () => {
+  it('sets DEFAULT_SHARD_COUNT to 16', () => {
+    expect(DEFAULT_SHARD_COUNT).toBe(16);
+  });
+
+  it('prioritizes my shard first, ranks by follow density, and caps at MAX_ACTIVE_SHARDS', () => {
+    const myPubkey = '00'.repeat(32);
+    const myShard = getAuthorShard(myPubkey);
+
+    const pubkeys = Array.from({ length: 100 }, (_, i) => i.toString(16).padStart(64, '0'));
+    const selected = selectPriorityShards(myPubkey, pubkeys);
+
+    expect(selected.length).toBeLessThanOrEqual(MAX_ACTIVE_SHARDS);
+    expect(selected[0]).toBe(myShard);
+    expect(new Set(selected).size).toBe(selected.length);
+
+    // Explicitly pack 5 followed pubkeys into a target shard distinct from myShard
+    const heavyPubkeys: string[] = [];
+    let heavyShard: string | null = null;
+    for (let i = 1; i < 1000 && heavyPubkeys.length < 5; i++) {
+      const candidate = i.toString(16).padStart(64, 'a');
+      const s = getAuthorShard(candidate);
+      if (s !== myShard && (!heavyShard || s === heavyShard)) {
+        heavyShard = s;
+        heavyPubkeys.push(candidate);
+      }
+    }
+    const singleFollows: string[] = [];
+    for (let i = 1000; i < 2000 && singleFollows.length < 10; i++) {
+      const candidate = i.toString(16).padStart(64, 'b');
+      const s = getAuthorShard(candidate);
+      if (s !== myShard && s !== heavyShard && !singleFollows.some((p) => getAuthorShard(p) === s)) {
+        singleFollows.push(candidate);
+      }
+    }
+    const ranked = selectPriorityShards(myPubkey, [...singleFollows, ...heavyPubkeys]);
+    expect(ranked[0]).toBe(myShard);
+    expect(ranked[1]).toBe(heavyShard);
+    expect(ranked).toHaveLength(MAX_ACTIVE_SHARDS);
+  });
+
+  it('enforces per-shard and total peer limits in shouldAcceptPeer', () => {
+    expect(shouldAcceptPeer(0, 0)).toBe(true);
+    expect(shouldAcceptPeer(MAX_PEERS_PER_SHARD - 1, MAX_TOTAL_PEERS - 1)).toBe(true);
+    expect(shouldAcceptPeer(MAX_PEERS_PER_SHARD, 10)).toBe(false);
+    expect(shouldAcceptPeer(2, MAX_TOTAL_PEERS)).toBe(false);
+  });
+
+  it('caps gossip targets at GOSSIP_FANOUT and excludes sender and banned peers', () => {
+    const peers = Array.from({ length: 12 }, (_, i) => `peer-${i}`);
+    const banned = new Set(['peer-2', 'peer-5']);
+
+    const targets = selectGossipTargets(
+      [...peers, 'peer-0', 'peer-1'],
+      GOSSIP_FANOUT,
+      'peer-0',
+      (id) => banned.has(id),
+      () => 0.42
+    );
+
+    expect(targets).toHaveLength(GOSSIP_FANOUT);
+    expect(new Set(targets).size).toBe(GOSSIP_FANOUT);
+    expect(targets).not.toContain('peer-0');
+    expect(targets).not.toContain('peer-2');
+    expect(targets).not.toContain('peer-5');
+  });
+});
+
+describe('hybrid relay sync: settings & buildRelaySyncFilters', () => {
+  it('defaults enableHybridRelaySync to false in DEFAULT_SETTINGS', () => {
+    expect(DEFAULT_SETTINGS.enableHybridRelaySync).toBe(false);
+  });
+
+  it('omits human author filter when hybridEnabled is false', () => {
+    const filters = buildRelaySyncFilters({
+      since: 1_700_000_000,
+      modPackPubkeys: ['c'.repeat(64)],
+      hybridEnabled: false,
+      myPubkey: 'a'.repeat(64),
+      followedPubkeys: ['b'.repeat(64)],
+    });
+
+    expect(filters).toHaveLength(2);
+    expect(filters.some((f) => Array.isArray(f.kinds) && f.kinds.includes(6))).toBe(false);
+  });
+
+  it('includes deduplicated human authors (self + follows, excluding excluded keys, capped at 50) when enabled', () => {
+    const myPubkey = '00'.repeat(32);
+    const excluded = 'ff'.repeat(32);
+    const manyFollows = Array.from({ length: 65 }, (_, i) =>
+      (i + 1).toString(16).padStart(64, '1')
+    );
+
+    const filters = buildRelaySyncFilters({
+      since: 1_700_000_000,
+      modPackPubkeys: [],
+      hybridEnabled: true,
+      myPubkey,
+      followedPubkeys: [excluded, myPubkey, ...manyFollows],
+      excludePubkeys: [excluded],
+    });
+
+    const humanFilter = filters.find(
+      (f) => Array.isArray(f.kinds) && (f.kinds as number[]).includes(6)
+    );
+    expect(humanFilter).toBeDefined();
+    const authors = humanFilter?.authors as string[];
+    expect(authors[0]).toBe(myPubkey);
+    expect(authors).not.toContain(excluded);
+    expect(new Set(authors).size).toBe(authors.length);
+    expect(authors.length).toBeLessThanOrEqual(50);
   });
 });
