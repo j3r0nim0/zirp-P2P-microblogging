@@ -51,6 +51,23 @@ struct NostrEvent {
 #[derive(Debug, Deserialize)]
 struct BotPostRequest {
     content: String,
+    reply_to_id: Option<String>,
+    reply_to_pubkey: Option<String>,
+    mention_pubkey: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FollowRequest {
+    target_pubkey: String,
+    action: Option<String>,
+    marker: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileRequest {
+    name: Option<String>,
+    about: Option<String>,
+    operator: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +84,26 @@ struct HealthResponse {
 }
 
 #[derive(Debug, Serialize)]
+struct InfoResponse {
+    pubkey_hex: String,
+    npub: String,
+    cached_events: usize,
+    follows_count: usize,
+    invite_url: String,
+}
+
+#[derive(Debug, Serialize)]
+struct FollowEdgeDto {
+    pubkey: String,
+    marker: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct FollowsResponse {
+    follows: Vec<FollowEdgeDto>,
+}
+
+#[derive(Debug, Serialize)]
 struct BotPostResponse {
     accepted: bool,
     event: NostrEvent,
@@ -79,6 +116,7 @@ struct SeedState {
     npub: String,
     api_token: String,
     cache: RwLock<VecDeque<NostrEvent>>,
+    follows: RwLock<Vec<(String, Option<String>)>>,
     tx: broadcast::Sender<NostrEvent>,
     ws_semaphore: Arc<Semaphore>,
     post_timestamps: Mutex<VecDeque<Instant>>,
@@ -319,16 +357,62 @@ fn sign_nostr_event(
     })
 }
 
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+fn sign_bot_event_with_tags(
+    state: &SeedState,
+    content: String,
+    reply_to_id: Option<&str>,
+    reply_to_pubkey: Option<&str>,
+    mention_pubkey: Option<&str>,
+) -> Result<NostrEvent, &'static str> {
+    let mut tags = vec![
+        vec!["bot".to_string(), "true".to_string()],
+        vec!["t".to_string(), "tweeter-bot".to_string()],
+    ];
+
+    if let Some(eid) = reply_to_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = eid.to_ascii_lowercase();
+        if !is_hex64(&lower) {
+            return Err("reply_to_id must be a 64-char hex event id");
+        }
+        tags.push(vec!["e".to_string(), lower, String::new(), "reply".to_string()]);
+    }
+
+    let mut seen_p: Vec<String> = Vec::new();
+    for raw_pk in [reply_to_pubkey, mention_pubkey].into_iter().flatten() {
+        let trimmed = raw_pk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let hex_pk = parse_pubkey_hex(trimmed)?;
+        if !seen_p.contains(&hex_pk) {
+            seen_p.push(hex_pk.clone());
+            tags.push(vec!["p".to_string(), hex_pk]);
+        }
+    }
+
+    sign_nostr_event(state, 1, tags, content)
+}
+
 fn sign_bot_event(state: &SeedState, content: String) -> Result<NostrEvent, &'static str> {
-    sign_nostr_event(
-        state,
-        1,
-        vec![
-            vec!["bot".to_string(), "true".to_string()],
-            vec!["t".to_string(), "tweeter-bot".to_string()],
-        ],
-        content,
-    )
+    sign_bot_event_with_tags(state, content, None, None, None)
+}
+
+fn sign_follow_list_event(
+    state: &SeedState,
+    follows: &[(String, Option<String>)],
+) -> Result<NostrEvent, &'static str> {
+    let tags = follows
+        .iter()
+        .map(|(pk, marker)| match marker {
+            Some(m) => vec!["p".to_string(), pk.clone(), String::new(), m.clone()],
+            None => vec!["p".to_string(), pk.clone()],
+        })
+        .collect();
+    sign_nostr_event(state, 3, tags, String::new())
 }
 
 fn is_valid_label_token(s: &str) -> bool {
@@ -396,13 +480,27 @@ fn parse_pubkey_hex(raw: &str) -> Result<String, &'static str> {
     Ok(hex::encode(bytes))
 }
 
-fn build_bot_profile_event_with_operator(
+fn build_bot_profile_event_with_overrides(
     state: &SeedState,
+    name_override: Option<&str>,
+    about_override: Option<&str>,
     operator_raw: Option<&str>,
 ) -> Result<NostrEvent, &'static str> {
-    let raw_name = std::env::var("SEED_BOT_NAME").unwrap_or_else(|_| "TweeterSeedBot".to_string());
-    let raw_about = std::env::var("SEED_BOT_ABOUT")
-        .unwrap_or_else(|_| "Automated plain-text feed from a Project Tweeter seed node.".to_string());
+    let raw_name = name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::env::var("SEED_BOT_NAME").unwrap_or_else(|_| "TweeterSeedBot".to_string())
+        });
+    let raw_about = about_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::env::var("SEED_BOT_ABOUT")
+                .unwrap_or_else(|_| "Automated plain-text feed from a Project Tweeter seed node.".to_string())
+        });
     let name = sanitize_text(&raw_name).unwrap_or_else(|_| "TweeterSeedBot".to_string());
     let about = sanitize_text(&raw_about)
         .unwrap_or_else(|_| "Automated plain-text feed.".to_string());
@@ -434,6 +532,13 @@ fn build_bot_profile_event_with_operator(
         ],
         content,
     )
+}
+
+fn build_bot_profile_event_with_operator(
+    state: &SeedState,
+    operator_raw: Option<&str>,
+) -> Result<NostrEvent, &'static str> {
+    build_bot_profile_event_with_overrides(state, None, None, operator_raw)
 }
 
 fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str> {
@@ -548,6 +653,39 @@ async fn health(
     Ok(Json(HealthResponse { status: "ok" }))
 }
 
+async fn info_endpoint(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+) -> Result<Json<InfoResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    let cached_events = state.cache.read().await.len();
+    let follows_count = state.follows.read().await.len();
+    let invite_url = format!("https://tweeter.kabam.io/?follow={}", state.npub);
+    Ok(Json(InfoResponse {
+        pubkey_hex: state.pubkey_hex.clone(),
+        npub: state.npub.clone(),
+        cached_events,
+        follows_count,
+        invite_url,
+    }))
+}
+
+async fn list_follows(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+) -> Result<Json<FollowsResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    let follows = state.follows.read().await;
+    let dto = follows
+        .iter()
+        .map(|(pubkey, marker)| FollowEdgeDto {
+            pubkey: pubkey.clone(),
+            marker: marker.clone(),
+        })
+        .collect();
+    Ok(Json(FollowsResponse { follows: dto }))
+}
+
 async fn list_events(
     headers: HeaderMap,
     State(state): State<Arc<SeedState>>,
@@ -602,8 +740,83 @@ async fn publish_bot_post(
     require_auth(&headers, &state.api_token, state.listen_port)?;
     check_post_rate_limit(&state).await?;
     let clean = sanitize_text(&payload.content).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let event = sign_bot_event(&state, clean)
+    let event = sign_bot_event_with_tags(
+        &state,
+        clean,
+        payload.reply_to_id.as_deref(),
+        payload.reply_to_pubkey.as_deref(),
+        payload.mention_pubkey.as_deref(),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    Ok(cache_and_broadcast(&state, event).await)
+}
+
+async fn update_follows(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+    Json(payload): Json<FollowRequest>,
+) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    check_post_rate_limit(&state).await?;
+
+    let target_hex =
+        parse_pubkey_hex(&payload.target_pubkey).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let action = payload.action.as_deref().unwrap_or("follow").trim();
+    if action != "follow" && action != "unfollow" {
+        return Err((StatusCode::BAD_REQUEST, "action must be 'follow' or 'unfollow'"));
+    }
+
+    let marker = match payload.marker.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("operator-of") => Some("operator-of".to_string()),
+        Some(_) => return Err((StatusCode::BAD_REQUEST, "Unsupported marker (only operator-of is allowed)")),
+        None => None,
+    };
+
+    let snapshot = {
+        let mut guard = state.follows.write().await;
+        if action == "unfollow" {
+            guard.retain(|(pk, _)| pk != &target_hex);
+        } else if let Some(existing) = guard.iter_mut().find(|(pk, _)| pk == &target_hex) {
+            existing.1 = marker;
+        } else {
+            guard.push((target_hex, marker));
+        }
+        guard.clone()
+    };
+
+    let event = sign_follow_list_event(&state, &snapshot)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(cache_and_broadcast(&state, event).await)
+}
+
+async fn broadcast_profile(
+    headers: HeaderMap,
+    State(state): State<Arc<SeedState>>,
+    Json(payload): Json<ProfileRequest>,
+) -> Result<Json<BotPostResponse>, (StatusCode, &'static str)> {
+    require_auth(&headers, &state.api_token, state.listen_port)?;
+    check_post_rate_limit(&state).await?;
+
+    let env_operator = std::env::var("SEED_BOT_OPERATOR").ok();
+    let op_raw = payload
+        .operator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_operator.as_deref());
+
+    if let Some(op) = op_raw {
+        parse_pubkey_hex(op).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
+
+    let event = build_bot_profile_event_with_overrides(
+        &state,
+        payload.name.as_deref(),
+        payload.about.as_deref(),
+        op_raw,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     Ok(cache_and_broadcast(&state, event).await)
 }
@@ -713,6 +926,7 @@ async fn main() {
         npub: npub.clone(),
         api_token: api_token.clone(),
         cache: RwLock::new(VecDeque::with_capacity(1024)),
+        follows: RwLock::new(Vec::new()),
         tx,
         ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
         post_timestamps: Mutex::new(VecDeque::with_capacity(MAX_POSTS_PER_MIN)),
@@ -742,10 +956,20 @@ async fn main() {
     let app = Router::new()
         .route("/", get(dashboard))
         .route("/health", get(health))
+        .route("/info", get(info_endpoint))
+        .route("/follows", get(list_follows))
         .route("/events", get(list_events))
         .route(
             "/post",
             post(publish_bot_post).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
+        )
+        .route(
+            "/follow",
+            post(update_follows).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
+        )
+        .route(
+            "/profile",
+            post(broadcast_profile).layer(DefaultBodyLimit::max(MAX_POST_BODY_BYTES)),
         )
         .route(
             "/label",
@@ -782,6 +1006,7 @@ mod tests {
             npub,
             api_token: "test-token-123".to_string(),
             cache: RwLock::new(VecDeque::new()),
+            follows: RwLock::new(Vec::new()),
             tx,
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
             post_timestamps: Mutex::new(VecDeque::new()),
@@ -977,5 +1202,61 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&ev.content).unwrap();
         assert_eq!(parsed["bot"], true);
         assert_eq!(parsed["operator"], op_hex);
+    }
+
+    #[test]
+    fn sign_bot_event_with_reply_and_follow_list_produce_valid_nip_tags() {
+        let state = test_state();
+        let friend = SigningKey::random(&mut rand::rngs::OsRng);
+        let friend_bytes = friend.verifying_key().to_bytes();
+        let friend_hex = hex::encode(friend_bytes);
+        let friend_npub = encode_npub(&friend_bytes).unwrap();
+        let parent_id = "ab".repeat(32);
+
+        let reply_ev = sign_bot_event_with_tags(
+            &state,
+            "Replying via MCP!".to_string(),
+            Some(&parent_id),
+            Some(&friend_npub),
+            None,
+        )
+        .unwrap();
+        assert_eq!(reply_ev.kind, 1);
+        assert!(reply_ev.tags.contains(&vec![
+            "e".to_string(),
+            parent_id,
+            String::new(),
+            "reply".to_string()
+        ]));
+        assert!(reply_ev.tags.contains(&vec!["p".to_string(), friend_hex.clone()]));
+
+        assert!(sign_bot_event_with_tags(
+            &state,
+            "Bad id".to_string(),
+            Some("not-hex"),
+            None,
+            None
+        )
+        .is_err());
+
+        let follow_ev =
+            sign_follow_list_event(&state, &[(friend_hex.clone(), Some("operator-of".to_string()))])
+                .unwrap();
+        assert_eq!(follow_ev.kind, 3);
+        assert_eq!(
+            follow_ev.tags,
+            vec![vec![
+                "p".to_string(),
+                friend_hex,
+                String::new(),
+                "operator-of".to_string()
+            ]]
+        );
+
+        let id_bytes = hex::decode(&follow_ev.id).unwrap();
+        let sig_bytes = hex::decode(&follow_ev.sig).unwrap();
+        let sig = Signature::try_from(sig_bytes.as_slice()).unwrap();
+        let vk = VerifyingKey::from_bytes(&hex::decode(&follow_ev.pubkey).unwrap()).unwrap();
+        assert!(vk.verify_raw(&id_bytes, &sig).is_ok());
     }
 }

@@ -1,0 +1,178 @@
+export interface NostrEvent {
+  id: string;
+  pubkey: string;
+  created_at: number;
+  kind: number;
+  tags: string[][];
+  content: string;
+  sig: string;
+}
+
+export interface SeedInfo {
+  pubkey_hex: string;
+  npub: string;
+  cached_events: number;
+  follows_count: number;
+  invite_url: string;
+}
+
+export interface FollowEdgeDto {
+  pubkey: string;
+  marker: string | null;
+}
+
+export interface BotPostResponse {
+  accepted: boolean;
+  event: NostrEvent;
+  cached_events: number;
+}
+
+export interface SeedNodeClientOptions {
+  seedUrl?: string;
+  apiToken?: string;
+  fetchFn?: typeof fetch;
+}
+
+/**
+ * Ensures SEED_URL points only to localhost/127.0.0.1 over HTTP or any HTTPS endpoint.
+ */
+export function validateSeedUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error('SEED_URL cannot be empty');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid SEED_URL: ${trimmed}`);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('SEED_URL must not contain embedded credentials');
+  }
+
+  const isLocalHttp =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new Error('SEED_URL must use http://127.0.0.1, http://localhost, or https://');
+  }
+
+  const normalized = parsed.toString().replace(/\/+$/, '');
+  return normalized;
+}
+
+export class SeedNodeClient {
+  public readonly baseUrl: string;
+  private readonly apiToken: string;
+  private readonly fetchFn: typeof fetch;
+
+  constructor(options: SeedNodeClientOptions = {}) {
+    this.baseUrl = validateSeedUrl(options.seedUrl ?? process.env.SEED_URL ?? 'http://127.0.0.1:8787');
+    this.apiToken = (options.apiToken ?? process.env.SEED_API_TOKEN ?? '').trim();
+    this.fetchFn = options.fetchFn ?? fetch;
+  }
+
+  private async request<T>(
+    path: string,
+    init: { method?: string; body?: unknown; auth?: boolean } = {}
+  ): Promise<T> {
+    const method = init.method ?? 'GET';
+    const headers: Record<string, string> = {};
+
+    if (init.auth !== false) {
+      if (!this.apiToken) {
+        throw new Error(
+          'SEED_API_TOKEN is not set. Pass it in MCP server env matching tweeter-seed-node.'
+        );
+      }
+      headers.Authorization = `Bearer ${this.apiToken}`;
+    }
+
+    let body: string | undefined;
+    if (init.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(init.body);
+    }
+
+    const res = await this.fetchFn(`${this.baseUrl}${path}`, {
+      method,
+      headers,
+      body,
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(
+        `Seed node ${method} ${path} failed (${res.status}): ${errText || res.statusText}`
+      );
+    }
+
+    return (await res.json()) as T;
+  }
+
+  public getHealth(): Promise<{ status: string }> {
+    return this.request<{ status: string }>('/health', { auth: false });
+  }
+
+  public getInfo(): Promise<SeedInfo> {
+    return this.request<SeedInfo>('/info');
+  }
+
+  public getEvents(): Promise<NostrEvent[]> {
+    return this.request<NostrEvent[]>('/events');
+  }
+
+  public getFollows(): Promise<{ follows: FollowEdgeDto[] }> {
+    return this.request<{ follows: FollowEdgeDto[] }>('/follows');
+  }
+
+  public post(params: {
+    content: string;
+    reply_to_id?: string;
+    reply_to_pubkey?: string;
+    mention_pubkey?: string;
+  }): Promise<BotPostResponse> {
+    return this.request<BotPostResponse>('/post', {
+      method: 'POST',
+      body: params,
+    });
+  }
+
+  public follow(params: {
+    target_pubkey: string;
+    action: 'follow' | 'unfollow';
+    marker?: string;
+  }): Promise<BotPostResponse> {
+    return this.request<BotPostResponse>('/follow', {
+      method: 'POST',
+      body: params,
+    });
+  }
+
+  public broadcastProfile(params: {
+    name?: string;
+    about?: string;
+    operator?: string;
+  }): Promise<BotPostResponse> {
+    return this.request<BotPostResponse>('/profile', {
+      method: 'POST',
+      body: params,
+    });
+  }
+
+  public label(params: {
+    target_pubkey: string;
+    label: string;
+    namespace?: string;
+    reason?: string;
+  }): Promise<BotPostResponse> {
+    return this.request<BotPostResponse>('/label', {
+      method: 'POST',
+      body: params,
+    });
+  }
+}
