@@ -58,6 +58,9 @@ describe('relayStream: parseNip65Relays & buildNip65EventTemplate', () => {
         ['r', 'https://not-ws.example.com'],
         ['r', 'javascript:alert(1)'],
         ['r', 'wss://user:pass@bad.example.com'],
+        ['r', 'wss://localhost:8787'],
+        ['r', 'wss://127.0.0.1:8787'],
+        ['r', 'wss://192.168.1.10/ws'],
         ['p', 'd'.repeat(64)],
       ],
     });
@@ -117,6 +120,20 @@ describe('sanitizer: kind 10002 envelope validation', () => {
       content: 'unexpected content',
     });
     expect(validateEventEnvelope(invalidContent).ok).toBe(false);
+
+    const privateHost = makeEvent({
+      kind: 10002,
+      tags: [['r', 'wss://127.0.0.1:8787']],
+      content: '',
+    });
+    expect(validateEventEnvelope(privateHost).ok).toBe(false);
+
+    const tooManyRelays = makeEvent({
+      kind: 10002,
+      tags: Array.from({ length: 13 }, (_, i) => ['r', `wss://relay${i}.example.com`]),
+      content: '',
+    });
+    expect(validateEventEnvelope(tooManyRelays).ok).toBe(false);
   });
 });
 
@@ -210,6 +227,7 @@ describe('relayStream: RelayStreamManager', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = originalWebSocket;
   });
@@ -260,6 +278,7 @@ describe('relayStream: RelayStreamManager', () => {
   });
 
   it('reconnects with exponential backoff and halts cleanly on stop()', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
     const manager = new RelayStreamManager({
       onEvents: () => {},
       baseBackoffMs: 1000,

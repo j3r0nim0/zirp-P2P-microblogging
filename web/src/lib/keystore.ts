@@ -31,12 +31,16 @@ async function saveEncryptedSecretKey(sk: Uint8Array): Promise<ActiveIdentity> {
 
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const skCopy = Uint8Array.from(sk);
-    const ciphertext = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv },
-      wrappingKey,
-      skCopy
-    );
-    skCopy.fill(0);
+    let ciphertext: ArrayBuffer;
+    try {
+      ciphertext = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv },
+        wrappingKey,
+        skCopy
+      );
+    } finally {
+      skCopy.fill(0);
+    }
 
     await db.keystore.put({
       id: PRIMARY_KEY_ID,
@@ -115,9 +119,11 @@ export async function loadOrCreateIdentity(preferNip07 = false): Promise<ActiveI
 
   const phrase = generateMnemonicPhrase();
   const sk = deriveSecretFromMnemonic(phrase);
-  const identity = await saveEncryptedSecretKey(sk);
-  await saveEncryptedMnemonic(phrase, identity.pubkey);
-  return identity;
+  return db.transaction('rw', db.keystore, async () => {
+    const identity = await saveEncryptedSecretKey(sk);
+    await saveEncryptedMnemonic(phrase, identity.pubkey);
+    return identity;
+  });
 }
 
 /**
@@ -141,15 +147,22 @@ export async function importLocalNsec(rawInput: string): Promise<ActiveIdentity>
       throw new Error('Invalid nsec key format');
     }
     if (decoded.type !== 'nsec' || !(decoded.data instanceof Uint8Array) || decoded.data.length !== 32) {
+      if (decoded.data instanceof Uint8Array) decoded.data.fill(0);
       throw new Error('Expected a valid nsec1… secret key');
     }
-    sk = new Uint8Array(decoded.data);
+    try {
+      sk = new Uint8Array(decoded.data);
+    } finally {
+      decoded.data.fill(0);
+    }
   }
 
-  const identity = await saveEncryptedSecretKey(sk);
-  // Clear any previously stored mnemonic so a raw nsec import never exposes a stale phrase
-  await db.keystore.delete(MNEMONIC_KEY_ID);
-  return identity;
+  return db.transaction('rw', db.keystore, async () => {
+    const identity = await saveEncryptedSecretKey(sk);
+    // Clear any previously stored mnemonic so a raw nsec import never exposes a stale phrase
+    await db.keystore.delete(MNEMONIC_KEY_ID);
+    return identity;
+  });
 }
 
 /**
@@ -158,9 +171,11 @@ export async function importLocalNsec(rawInput: string): Promise<ActiveIdentity>
  */
 export async function importLocalMnemonic(phrase: string): Promise<ActiveIdentity> {
   const sk = deriveSecretFromMnemonic(phrase);
-  const identity = await saveEncryptedSecretKey(sk);
-  await saveEncryptedMnemonic(phrase, identity.pubkey);
-  return identity;
+  return db.transaction('rw', db.keystore, async () => {
+    const identity = await saveEncryptedSecretKey(sk);
+    await saveEncryptedMnemonic(phrase, identity.pubkey);
+    return identity;
+  });
 }
 
 /**

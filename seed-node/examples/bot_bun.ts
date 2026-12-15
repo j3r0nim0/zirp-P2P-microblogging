@@ -61,7 +61,11 @@ function printUsage(): void {
 }
 
 function normalizeSeedUrl(raw: string | undefined): string {
-  const candidate = (raw ?? DEFAULT_SEED_URL).trim().replace(/\/+$/, "");
+  const candidate = (raw ?? DEFAULT_SEED_URL).trim();
+  if (!candidate) {
+    console.error("Error: SEED_URL cannot be empty.");
+    process.exit(2);
+  }
   let parsed: URL;
   try {
     parsed = new URL(candidate);
@@ -69,11 +73,22 @@ function normalizeSeedUrl(raw: string | undefined): string {
     console.error(`Error: invalid SEED_URL "${candidate}".`);
     process.exit(2);
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    console.error(`Error: SEED_URL must use http:// or https:// (got ${parsed.protocol}).`);
+  if (parsed.username || parsed.password) {
+    console.error("Error: SEED_URL must not contain embedded credentials.");
     process.exit(2);
   }
-  return candidate;
+  if (parsed.search || parsed.hash) {
+    console.error("Error: SEED_URL must not contain query parameters or hash fragments.");
+    process.exit(2);
+  }
+  const isLocalHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
+  if (parsed.protocol !== "https:" && !isLocalHttp) {
+    console.error("Error: SEED_URL must use http://127.0.0.1, http://localhost, or https://.");
+    process.exit(2);
+  }
+  return parsed.toString().replace(/\/+$/, "");
 }
 
 async function apiRequest<T>(
@@ -89,6 +104,8 @@ async function apiRequest<T>(
   const init: RequestInit = {
     method: body ? "POST" : "GET",
     headers,
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
   };
   if (body) {
     headers["Content-Type"] = "application/json";

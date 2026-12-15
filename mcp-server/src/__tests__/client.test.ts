@@ -8,9 +8,11 @@ describe('validateSeedUrl', () => {
     expect(validateSeedUrl('https://seed.example.com/api/')).toBe('https://seed.example.com/api');
   });
 
-  it('rejects plain HTTP on non-localhost hosts and embedded credentials', () => {
+  it('rejects plain HTTP on non-localhost hosts, credentials, query strings, and hashes', () => {
     expect(() => validateSeedUrl('http://seed.example.com:8787')).toThrow();
     expect(() => validateSeedUrl('https://user:pass@127.0.0.1:8787')).toThrow();
+    expect(() => validateSeedUrl('https://seed.example.com/?x=1')).toThrow();
+    expect(() => validateSeedUrl('https://seed.example.com/#frag')).toThrow();
     expect(() => validateSeedUrl('')).toThrow();
   });
 });
@@ -62,12 +64,22 @@ describe('SeedNodeClient', () => {
     });
     await expect(noTokenClient.getInfo()).rejects.toThrow(/SEED_API_TOKEN/);
 
-    const errFetch = vi.fn(async () => new Response('Links not allowed', { status: 400 }));
+    const errFetch = vi.fn(async () => new Response('Links not allowed\n' + 'x'.repeat(500), { status: 400 }));
     const errClient = new SeedNodeClient({
       seedUrl: 'http://127.0.0.1:8787',
       apiToken: 'tok',
       fetchFn: errFetch as unknown as typeof fetch,
     });
-    await expect(errClient.post({ content: 'https://bad.example' })).rejects.toThrow(/400.*Links not allowed/);
+    try {
+      await errClient.post({ content: 'https://bad.example' });
+      expect.unreachable('Should throw on 400');
+    } catch (err) {
+      const msg = (err as Error).message;
+      expect(msg).toMatch(/400.*Links not allowed/);
+      expect(msg).not.toContain('\n');
+      expect(msg.length).toBeLessThan(360);
+    }
+
+    expect((errFetch.mock.calls[0]?.[1] as RequestInit | undefined)?.redirect).toBe('error');
   });
 });

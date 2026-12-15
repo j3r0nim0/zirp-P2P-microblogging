@@ -2,7 +2,11 @@
 import { finalizeEvent, getPublicKey, verifyEvent } from 'nostr-tools';
 import * as nip44 from 'nostr-tools/nip44';
 import { db, getSettings, putEventWithReplaceableRules } from '../lib/db';
-import { assessPubkey, detectBehavioralAutomation } from '../lib/heuristics';
+import {
+  assessPubkey,
+  detectBehavioralAutomation,
+  loadPrefetchedWotContext,
+} from '../lib/heuristics';
 import { decryptLocalSecretKeyBytes } from '../lib/keystore';
 import { addToLocalBlacklist } from '../lib/moderation';
 import { countLeadingZeroBits, mineNip13Nonce } from '../lib/pow';
@@ -274,6 +278,7 @@ async function indexSideEffects(ev: NostrEvent, myPubkey?: string): Promise<void
 async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: string) {
   const nowSec = Math.floor(Date.now() / 1000);
   const settings = await getSettings();
+  let prefetchedWot = peerId !== 'local' ? await loadPrefetchedWotContext(myPubkey) : undefined;
   const accepted: NostrEvent[] = [];
   let rejectedCount = 0;
   let peerPenalty = 0;
@@ -342,8 +347,10 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
 
     // 7. Trust, Rate-Limit, PoW & Quarantine checks for remote events
     if (peerId !== 'local') {
-      const trust = await assessPubkey(ev.pubkey, myPubkey);
-      suspectedAutomated = trust.suspectedAutomated;
+      const trust = await assessPubkey(ev.pubkey, myPubkey, {
+        skipBehavioral: true,
+        prefetched: prefetchedWot,
+      });
 
       if (trust.isQuarantined) {
         rememberId(ev.id);
@@ -373,8 +380,7 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
           rejectedCount++;
           continue;
         }
-      } else if (ev.kind === 3) {
-        const isSelf = Boolean(myPubkey && ev.pubkey === myPubkey);
+      } else if (ev.kind === 3 || ev.kind === 10002) {
         if (!isSelf && trust.hop !== 1) {
           rejectedCount++;
           continue;
@@ -411,10 +417,13 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
     rememberId(ev.id);
     if (inserted) {
       await indexSideEffects(ev, myPubkey);
+      if (ev.kind === 3 && peerId !== 'local' && myPubkey && ev.pubkey === myPubkey) {
+        prefetchedWot = await loadPrefetchedWotContext(myPubkey);
+      }
 
-      // Re-evaluate passive behavioral heuristics after persistence so an incoming
+      // Evaluate passive behavioral heuristics once post-insert so an incoming
       // post that crosses the 24/7 cadence or sub-human reply threshold is gated immediately.
-      if (!suspectedAutomated && peerId !== 'local' && !isBot && !isSelf && ev.kind === 1) {
+      if (peerId !== 'local' && !isBot && !isSelf && ev.kind === 1) {
         const behavioral = await detectBehavioralAutomation(ev.pubkey, nowSec);
         suspectedAutomated = behavioral.suspectedAutomated;
       }

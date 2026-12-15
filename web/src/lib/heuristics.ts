@@ -15,6 +15,17 @@ export interface BehavioralAssessment {
   automationReason?: string;
 }
 
+export interface PrefetchedWotContext {
+  oneHopSet: Set<string>;
+  twoHopSet: Set<string>;
+  subscribedMods: Set<string>;
+}
+
+export interface AssessPubkeyOptions {
+  skipBehavioral?: boolean;
+  prefetched?: PrefetchedWotContext;
+}
+
 export interface BehavioralPostSample {
   created_at: number;
   content: string;
@@ -106,13 +117,44 @@ export async function detectBehavioralAutomation(
   return evaluateBehavioralAutomation(recent48h, parentCreatedAtById);
 }
 
+export async function loadPrefetchedWotContext(
+  myPubkey?: string
+): Promise<PrefetchedWotContext> {
+  const oneHopSet = new Set<string>();
+  const twoHopSet = new Set<string>();
+
+  if (myPubkey) {
+    const myFollows = await db.follows.where('follower').equals(myPubkey).toArray();
+    for (const f of myFollows) {
+      oneHopSet.add(f.target);
+    }
+
+    if (oneHopSet.size > 0) {
+      const allTwoHop = await db.follows
+        .where('follower')
+        .anyOf(Array.from(oneHopSet))
+        .toArray();
+      for (const e of allTwoHop) {
+        if (!oneHopSet.has(e.target) && e.target !== myPubkey) {
+          twoHopSet.add(e.target);
+        }
+      }
+    }
+  }
+
+  const modPacks = await db.mod_packs.toArray();
+  const subscribedMods = new Set(modPacks.map((m) => m.pubkey));
+  return { oneHopSet, twoHopSet, subscribedMods };
+}
+
 /**
  * Evaluates a pubkey's Multi-Path Web of Trust score, WoT report consensus,
  * subscribed NIP-32 mod pack labels, two-way operator claim, and velocity heuristics.
  */
 export async function assessPubkey(
   targetPubkey: string,
-  myPubkey?: string
+  myPubkey?: string,
+  options?: AssessPubkeyOptions
 ): Promise<TrustAssessment> {
   if (myPubkey && targetPubkey === myPubkey) {
     return { hop: 0, pathCount: 1, isQuarantined: false, suspectedAutomated: false };
@@ -123,17 +165,21 @@ export async function assessPubkey(
   // 1. Multi-path Web of Trust (1-hop & 2-hop)
   let hop: 0 | 1 | 2 | null = null;
   let pathCount = 0;
-  const oneHopSet = new Set<string>();
-  const twoHopSet = new Set<string>();
+  const prefetched = options?.prefetched;
+  const oneHopSet = prefetched?.oneHopSet ?? new Set<string>();
+  const twoHopSet = prefetched?.twoHopSet ?? new Set<string>();
 
   if (myPubkey) {
-    const myFollows = await db.follows.where('follower').equals(myPubkey).toArray();
-    for (const f of myFollows) {
-      oneHopSet.add(f.target);
-      if (f.target === targetPubkey) {
-        hop = 1;
-        pathCount += 1;
+    if (!prefetched) {
+      const myFollows = await db.follows.where('follower').equals(myPubkey).toArray();
+      for (const f of myFollows) {
+        oneHopSet.add(f.target);
       }
+    }
+
+    if (oneHopSet.has(targetPubkey)) {
+      hop = 1;
+      pathCount += 1;
     }
 
     if (oneHopSet.size > 0) {
@@ -148,14 +194,15 @@ export async function assessPubkey(
         pathCount += secondHopEdges.length;
       }
 
-      // Gather 2-hop set for WoT report weighting
-      const allTwoHop = await db.follows
-        .where('follower')
-        .anyOf(Array.from(oneHopSet))
-        .toArray();
-      for (const e of allTwoHop) {
-        if (!oneHopSet.has(e.target) && e.target !== myPubkey) {
-          twoHopSet.add(e.target);
+      if (!prefetched) {
+        const allTwoHop = await db.follows
+          .where('follower')
+          .anyOf(Array.from(oneHopSet))
+          .toArray();
+        for (const e of allTwoHop) {
+          if (!oneHopSet.has(e.target) && e.target !== myPubkey) {
+            twoHopSet.add(e.target);
+          }
         }
       }
     }
@@ -172,8 +219,8 @@ export async function assessPubkey(
   }
 
   // 3. Subscribed NIP-32 Moderator Labels (kind: 1985)
-  const modPacks = await db.mod_packs.toArray();
-  const subscribedMods = new Set(modPacks.map((m) => m.pubkey));
+  const subscribedMods =
+    prefetched?.subscribedMods ?? new Set((await db.mod_packs.toArray()).map((m) => m.pubkey));
   if (subscribedMods.size > 0) {
     const labels = await db.mod_labels
       .where('targetPubkey')
@@ -229,7 +276,7 @@ export async function assessPubkey(
   let suspectedAutomated = false;
   let automationReason: string | undefined;
 
-  if (!profile?.bot) {
+  if (!options?.skipBehavioral && !profile?.bot) {
     const behavioral = await detectBehavioralAutomation(targetPubkey);
     suspectedAutomated = behavioral.suspectedAutomated;
     automationReason = behavioral.automationReason;
