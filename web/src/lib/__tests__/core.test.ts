@@ -316,8 +316,8 @@ describe('handles: formatHandle', () => {
     const npub = nip19.npubEncode(pubkey);
 
     expect(
-      getInviteTarget(npub, { protocol: 'https:', origin: 'https://zirp.kabam.io', pathname: '/' })
-    ).toBe(`https://zirp.kabam.io/?follow=${npub}`);
+      getInviteTarget(npub, { protocol: 'https:', origin: 'https://mirror.example', pathname: '/' })
+    ).toBe(`https://mirror.example/?follow=${npub}`);
 
     expect(
       getInviteTarget(npub, {
@@ -344,8 +344,8 @@ describe('handles: formatHandle', () => {
     expect(decodePubkeyInput(npub)).toBe(pubkey);
     expect(decodePubkeyInput(`nostr:${npub}`)).toBe(pubkey);
     expect(decodePubkeyInput(`NOSTR:${npub}`)).toBe(pubkey);
-    expect(decodePubkeyInput(`https://zirp.kabam.io/?follow=${npub}`)).toBe(pubkey);
-    expect(decodePubkeyInput('https://zirp.kabam.io/?foo=bar')).toBeNull();
+    expect(decodePubkeyInput(`https://mirror.example/?follow=${npub}`)).toBe(pubkey);
+    expect(decodePubkeyInput('https://mirror.example/?foo=bar')).toBeNull();
   });
 });
 

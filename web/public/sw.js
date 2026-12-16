@@ -8,6 +8,8 @@ const APP_SHELL = [
   './icon-192.png',
   './icon-512.png',
 ];
+const INDEX_PATH = new URL('./index.html', self.location.href).pathname;
+const INDEX_URL = new URL('./index.html', self.location.href).href;
 const ALLOWLISTED_PATHS = APP_SHELL.map((entry) => new URL(entry, self.location.href).pathname);
 
 function isAllowlistedAsset(pathname) {
@@ -58,14 +60,14 @@ self.addEventListener('fetch', (event) => {
             response.ok &&
             response.type === 'basic' &&
             contentType.includes('text/html') &&
-            (url.pathname === '/' || url.pathname === '/index.html')
+            (url.pathname === BASE_PATH || url.pathname === INDEX_PATH)
           ) {
             const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy));
+            caches.open(CACHE_NAME).then((cache) => cache.put(INDEX_URL, copy));
           }
           return response;
         })
-        .catch(() => caches.match('/index.html'))
+        .catch(() => caches.match(INDEX_URL))
     );
     return;
   }
