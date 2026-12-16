@@ -24,8 +24,10 @@ import {
 import {
   DEFAULT_ICE_SERVERS,
   DEFAULT_NOSTR_RELAYS,
+  DEFAULT_SHARD_COUNT,
   buildRelaySyncFilters,
   getAuthorShard,
+  normalizeShardCount,
   parseIceServersInput,
 } from './shards';
 import { WELCOME_BOT_PUBKEY } from './welcomeBot';
@@ -91,6 +93,8 @@ class MeshController {
   private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
   private forceTurnRelay = false;
   private hybridRelaySync = false;
+  private relayFirstMode = false;
+  private shardCount = DEFAULT_SHARD_COUNT;
   private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
   private relayStream: RelayStreamManager;
   private streamBuffer = new Map<string, NostrEvent>();
@@ -353,6 +357,8 @@ class MeshController {
         : DEFAULT_ICE_SERVERS;
     this.forceTurnRelay = Boolean(settings.useCustomIceServers && settings.forceTurnRelay);
     this.hybridRelaySync = Boolean(settings.enableHybridRelaySync);
+    this.relayFirstMode = Boolean(settings.relayFirstMode);
+    this.shardCount = normalizeShardCount(settings.shardCount);
 
     await this.joinWotShards();
     void this.syncBotsFromRelays();
@@ -387,6 +393,29 @@ class MeshController {
     this.emitStatus();
   }
 
+  public async setRelayFirstMode(enabled: boolean): Promise<void> {
+    this.relayFirstMode = enabled;
+    if (!this.isLeader) return;
+    await this.joinWotShards();
+    this.emitStatus();
+  }
+
+  public async setShardCount(count: number): Promise<void> {
+    const normalized = normalizeShardCount(count);
+    if (normalized === this.shardCount) return;
+    this.shardCount = normalized;
+    if (!this.isLeader) return;
+    const oldRooms = Array.from(this.rooms.values());
+    this.rooms.clear();
+    this.shardPeers.clear();
+    this.sendBatchMap.clear();
+    this.sendNegMap.clear();
+    this.peers.clear();
+    await Promise.allSettled(oldRooms.map((r) => r.leave()));
+    await this.joinWotShards();
+    this.emitStatus();
+  }
+
   public async joinWotShards() {
     if (!this.isLeader) return;
     if (!this.myPubkey) return;
@@ -396,7 +425,29 @@ class MeshController {
       .map((edge) => edge.target)
       .filter((target) => target !== WELCOME_BOT_PUBKEY);
 
-    const targetShards = selectPriorityShards(this.myPubkey, followedPubkeys, MAX_ACTIVE_SHARDS);
+    const maxShards = this.relayFirstMode && this.hybridRelaySync ? 1 : MAX_ACTIVE_SHARDS;
+    const targetShards = selectPriorityShards(
+      this.myPubkey,
+      followedPubkeys,
+      maxShards,
+      this.shardCount
+    );
+    const targetSet = new Set(targetShards);
+
+    for (const [existingShard, room] of Array.from(this.rooms.entries())) {
+      if (!targetSet.has(existingShard)) {
+        this.rooms.delete(existingShard);
+        this.shardPeers.delete(existingShard);
+        this.sendBatchMap.delete(existingShard);
+        this.sendNegMap.delete(existingShard);
+        void room.leave().catch(() => {});
+      }
+    }
+    this.peers.clear();
+    for (const shardSet of this.shardPeers.values()) {
+      for (const p of shardSet) this.peers.add(p);
+    }
+
     for (const shardId of targetShards) {
       this.joinShard(shardId);
     }
@@ -486,6 +537,9 @@ class MeshController {
       void this.startRelayStream();
     } else {
       this.stopRelayStream();
+    }
+    if (this.relayFirstMode) {
+      void this.joinWotShards();
     }
   }
 
@@ -934,7 +988,7 @@ class MeshController {
           (e) =>
             e.kind !== 10000 &&
             e.pubkey !== WELCOME_BOT_PUBKEY &&
-            getAuthorShard(e.pubkey) === shardId
+            getAuthorShard(e.pubkey, this.shardCount) === shardId
         )
         .toArray();
 
@@ -1015,7 +1069,7 @@ class MeshController {
             (e) =>
               e.kind !== 10000 &&
               e.pubkey !== WELCOME_BOT_PUBKEY &&
-              getAuthorShard(e.pubkey) === shardId
+              getAuthorShard(e.pubkey, this.shardCount) === shardId
           )
           .toArray();
 
@@ -1203,7 +1257,7 @@ class MeshController {
 
     const byShard = new Map<string, NostrEvent[]>();
     for (const ev of publicEvents) {
-      const shardId = getAuthorShard(ev.pubkey);
+      const shardId = getAuthorShard(ev.pubkey, this.shardCount);
       const list = byShard.get(shardId);
       if (list) list.push(ev);
       else byShard.set(shardId, [ev]);
@@ -1385,9 +1439,11 @@ class MeshController {
       identity
     );
     if (this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
-      this.joinShard(getAuthorShard(targetPubkey));
+      if (!(this.relayFirstMode && this.hybridRelaySync)) {
+        this.joinShard(getAuthorShard(targetPubkey, this.shardCount));
+      }
       if (this.hybridRelaySync) {
-        void this.relayStream.updateFilters(() => this.buildLiveStreamFilters());
+        void this.relayStream.updateFilters((relayUrl) => this.buildLiveStreamFilters(relayUrl));
       }
       this.emitStatus();
     }
@@ -1420,11 +1476,13 @@ class MeshController {
     );
 
     if (!alreadyFollowing && this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
-      this.joinShard(getAuthorShard(targetPubkey));
+      if (!(this.relayFirstMode && this.hybridRelaySync)) {
+        this.joinShard(getAuthorShard(targetPubkey, this.shardCount));
+      }
       this.emitStatus();
     }
     if (this.isLeader && this.hybridRelaySync && targetPubkey !== WELCOME_BOT_PUBKEY) {
-      void this.relayStream.updateFilters(() => this.buildLiveStreamFilters());
+      void this.relayStream.updateFilters((relayUrl) => this.buildLiveStreamFilters(relayUrl));
     }
 
     return !alreadyFollowing;
@@ -1468,7 +1526,7 @@ class MeshController {
     if (claimed && this.isLeader && botPubkey !== WELCOME_BOT_PUBKEY) {
       void this.joinWotShards();
       if (this.hybridRelaySync) {
-        void this.relayStream.updateFilters(() => this.buildLiveStreamFilters());
+        void this.relayStream.updateFilters((relayUrl) => this.buildLiveStreamFilters(relayUrl));
       }
       this.emitStatus();
     }

@@ -1,6 +1,14 @@
 import { chunkAuthors } from './relayStream';
 
 export const DEFAULT_SHARD_COUNT = 16;
+export const ALLOWED_SHARD_COUNTS = [16, 64, 128, 256] as const;
+
+export function normalizeShardCount(raw?: number): number {
+  if (typeof raw === 'number' && (ALLOWED_SHARD_COUNTS as readonly number[]).includes(raw)) {
+    return raw;
+  }
+  return DEFAULT_SHARD_COUNT;
+}
 
 export const DEFAULT_NOSTR_RELAYS = [
   'wss://relay.primal.net',

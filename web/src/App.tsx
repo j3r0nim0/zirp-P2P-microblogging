@@ -29,7 +29,12 @@ import { ModerationTab } from './components/ModerationTab';
 import { PostCard } from './components/PostCard';
 import { db, getSettings, updateSettings } from './lib/db';
 import { decodePubkeyInput, formatHandle, shortKey } from './lib/handles';
-import { assessPubkey } from './lib/heuristics';
+import {
+  assessEventQuarantine,
+  assessPubkey,
+  loadPrefetchedWotContext,
+  passesWotHopFilter,
+} from './lib/heuristics';
 import {
   exportLocalMnemonic,
   exportLocalNsec,
@@ -44,7 +49,12 @@ import { isValidMnemonicPhrase } from './lib/mnemonic';
 import { addToLocalBlacklist, isEventMuted, removeFromLocalBlacklist } from './lib/moderation';
 import { MAX_POST_CHARS, sanitizePostText } from './lib/sanitizer';
 import { seedWelcomeBotIfFirstRun, WELCOME_BOT_PUBKEY } from './lib/welcomeBot';
-import { DEFAULT_SETTINGS, type MeshStatus, type ProfileMetadata } from './types/nostr';
+import {
+  DEFAULT_SETTINGS,
+  type MeshStatus,
+  type NostrEvent,
+  type ProfileMetadata,
+} from './types/nostr';
 
 type TabKey = 'home' | 'following' | 'bots' | 'moderation' | 'about';
 
@@ -129,22 +139,25 @@ export default function App() {
   }, [allProfiles]);
 
   const discoveredBots = useMemo(
-    () => allProfiles.filter((p) => p.bot),
-    [allProfiles]
+    () => allProfiles.filter((p) => p.bot && !mutedPubkeys.has(p.pubkey)),
+    [allProfiles, mutedPubkeys]
   );
 
-  // Offline-first reactive timeline with pre-mount quarantine filtering (no DOM flash)
+  // Offline-first reactive timeline with pre-mount quarantine, repost & strict WoT filtering
   const posts = useLiveQuery(
     async () => {
-      const [rows, twoHopEdges, blacklist] = await Promise.all([
+      const [rows, twoHopEdges, blacklist, prefetched] = await Promise.all([
         db.events.orderBy('created_at').reverse().limit(250).toArray(),
         db.follows.where('hop').equals(2).toArray(),
         db.blacklist.toArray(),
+        loadPrefetchedWotContext(identity?.pubkey),
       ]);
       const twoHopSet = new Set(twoHopEdges.map((e) => e.target));
 
       const candidates = rows.filter((r) => {
-        if (r.kind !== 1 || r.reply_to) return false;
+        const isTopLevelPost = r.kind === 1 && !r.reply_to;
+        const isRepost = r.kind === 6 && Boolean(r.content);
+        if (!isTopLevelPost && !isRepost) return false;
         if (isEventMuted(r, blacklist)) return false;
         const isFollowed = followedSet.has(r.pubkey) || r.pubkey === identity?.pubkey;
         const inWot = isFollowed || twoHopSet.has(r.pubkey);
@@ -154,24 +167,56 @@ export default function App() {
         return true;
       });
 
-      const quarantineCache = new Map<string, boolean>();
+      const assessmentCache = new Map<string, Awaited<ReturnType<typeof assessPubkey>>>();
+      const getAssessment = async (pk: string) => {
+        let cached = assessmentCache.get(pk);
+        if (!cached) {
+          cached = await assessPubkey(pk, identity?.pubkey, { prefetched });
+          assessmentCache.set(pk, cached);
+        }
+        return cached;
+      };
+
       const visible = [];
       for (const ev of candidates) {
-        let isQuarantined = quarantineCache.get(ev.pubkey);
-        if (isQuarantined === undefined) {
-          const assessment = await assessPubkey(ev.pubkey, identity?.pubkey);
-          isQuarantined = assessment.isQuarantined;
-          quarantineCache.set(ev.pubkey, isQuarantined);
+        const isFollowed = followedSet.has(ev.pubkey) || ev.pubkey === identity?.pubkey;
+        const assessment = await getAssessment(ev.pubkey);
+        if (assessment.isQuarantined) continue;
+        if (!passesWotHopFilter(assessment.hop, assessment.pathCount, settings.strictMultiPathWot)) {
+          continue;
         }
-        if (!isQuarantined) {
-          visible.push(ev);
+        if ((ev.is_bot || assessment.reclassifiedAsBot) && settings.hideUnfollowedBots && !isFollowed) {
+          continue;
         }
+        if (await assessEventQuarantine(ev.id, identity?.pubkey, prefetched)) continue;
+
+        if (ev.kind === 6) {
+          let embedded: NostrEvent | null = null;
+          try {
+            const parsed = JSON.parse(ev.content) as NostrEvent;
+            if (parsed && parsed.kind === 1 && typeof parsed.id === 'string' && typeof parsed.pubkey === 'string') {
+              embedded = parsed;
+            }
+          } catch {
+            embedded = null;
+          }
+          if (!embedded) continue;
+          if (isEventMuted(embedded, blacklist)) continue;
+          const embAssessment = await getAssessment(embedded.pubkey);
+          if (embAssessment.isQuarantined) continue;
+          if (await assessEventQuarantine(embedded.id, identity?.pubkey, prefetched)) continue;
+        }
+
+        visible.push(ev);
       }
       return visible;
     },
     [
       tab,
       settings.hideUnfollowedBots,
+      settings.strictMultiPathWot,
+      settings.wotReportThreshold1Hop,
+      settings.wotReportThreshold2Hop,
       myFollowEdges.length,
       modPacks.length,
       reportsCount,
@@ -857,6 +902,7 @@ export default function App() {
                         identity={identity}
                         profile={profilesMap.get(post.pubkey)}
                         isFollowing={followedSet.has(post.pubkey)}
+                        followedSet={followedSet}
                         profilesMap={profilesMap}
                       />
                     ))}
@@ -871,6 +917,7 @@ export default function App() {
           <BotsTab
             bots={discoveredBots}
             followedSet={followedSet}
+            mutedPubkeys={mutedPubkeys}
             identity={identity}
             profilesMap={profilesMap}
           />

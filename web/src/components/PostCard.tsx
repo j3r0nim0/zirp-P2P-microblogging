@@ -14,18 +14,26 @@ import {
 import { db, getSettings } from '../lib/db';
 import { Avatar } from './Avatar';
 import { formatHandle, shortKey } from '../lib/handles';
-import { assessPubkey, type TrustAssessment } from '../lib/heuristics';
+import {
+  assessEventQuarantine,
+  assessPubkey,
+  loadPrefetchedWotContext,
+  passesWotHopFilter,
+  type TrustAssessment,
+} from '../lib/heuristics';
 import type { ActiveIdentity } from '../lib/keystore';
 import { mesh } from '../lib/mesh';
 import { addToLocalBlacklist, isEventMuted, muteAllBotsByOperator } from '../lib/moderation';
+import { countLeadingZeroBits } from '../lib/pow';
 import { WELCOME_BOT_PUBKEY } from '../lib/welcomeBot';
-import type { ProfileMetadata, ReportCategory, StoredEvent } from '../types/nostr';
+import type { NostrEvent, ProfileMetadata, ReportCategory, StoredEvent } from '../types/nostr';
 
 interface PostCardProps {
   post: StoredEvent;
   identity: ActiveIdentity | null;
   profile?: ProfileMetadata;
   isFollowing: boolean;
+  followedSet?: Set<string>;
   profilesMap: Map<string, ProfileMetadata>;
 }
 
@@ -42,8 +50,34 @@ export function PostCard({
   identity,
   profile,
   isFollowing,
+  followedSet,
   profilesMap,
 }: PostCardProps) {
+  const isRepost = post.kind === 6;
+  let embeddedRepost: StoredEvent | null = null;
+  if (isRepost && post.content) {
+    try {
+      const parsed = JSON.parse(post.content) as NostrEvent;
+      if (parsed && parsed.kind === 1 && typeof parsed.id === 'string' && typeof parsed.pubkey === 'string') {
+        const embProf = profilesMap.get(parsed.pubkey);
+        const embIsBot = Boolean(
+          parsed.tags?.some((t) => t[0] === 'bot' && t[1] === 'true') || embProf?.bot
+        );
+        embeddedRepost = {
+          ...parsed,
+          received_at: post.received_at,
+          is_bot: embIsBot,
+          pow_bits: countLeadingZeroBits(parsed.id),
+        };
+      }
+    } catch {
+      embeddedRepost = null;
+    }
+  }
+  const displayPost = embeddedRepost ?? post;
+  const displayProfile = isRepost && embeddedRepost ? profilesMap.get(displayPost.pubkey) : profile;
+  const displayIsFollowing =
+    isRepost && embeddedRepost && followedSet ? followedSet.has(displayPost.pubkey) : isFollowing;
   const [showReplies, setShowReplies] = useState(false);
   const [replyDraft, setReplyDraft] = useState('');
   const [replying, setReplying] = useState(false);
@@ -76,12 +110,13 @@ export function PostCard({
 
   const replies = useLiveQuery(
     async () => {
-      const [rawReplies, settings, blacklist, myFollows, twoHop] = await Promise.all([
-        db.events.where('reply_to').equals(post.id).sortBy('created_at'),
+      const [rawReplies, settings, blacklist, myFollows, twoHop, prefetched] = await Promise.all([
+        db.events.where('reply_to').equals(displayPost.id).sortBy('created_at'),
         getSettings(),
         db.blacklist.toArray(),
         identity?.pubkey ? db.follows.where('follower').equals(identity.pubkey).toArray() : [],
         db.follows.where('hop').equals(2).toArray(),
+        loadPrefetchedWotContext(identity?.pubkey),
       ]);
 
       const oneHopSet = new Set(myFollows.map((f) => f.target));
@@ -93,35 +128,40 @@ export function PostCard({
         const isSelf = reply.pubkey === identity?.pubkey;
         const isFollowed = isSelf || oneHopSet.has(reply.pubkey);
         if (!isFollowed && !twoHopSet.has(reply.pubkey)) continue;
-        if (reply.is_bot && settings.hideUnfollowedBots && !isFollowed) continue;
-        const assessment = await assessPubkey(reply.pubkey, identity?.pubkey);
-        if (!assessment.isQuarantined) {
-          visible.push(reply);
+        const assessment = await assessPubkey(reply.pubkey, identity?.pubkey, { prefetched });
+        if (assessment.isQuarantined) continue;
+        if (!passesWotHopFilter(assessment.hop, assessment.pathCount, settings.strictMultiPathWot)) {
+          continue;
         }
+        if ((reply.is_bot || assessment.reclassifiedAsBot) && settings.hideUnfollowedBots && !isFollowed) {
+          continue;
+        }
+        if (await assessEventQuarantine(reply.id, identity?.pubkey, prefetched)) continue;
+        visible.push(reply);
       }
       return visible;
     },
-    [post.id, identity?.pubkey],
+    [displayPost.id, identity?.pubkey],
     []
   );
 
   useEffect(() => {
     let active = true;
-    assessPubkey(post.pubkey, identity?.pubkey).then((res) => {
+    assessPubkey(displayPost.pubkey, identity?.pubkey).then((res) => {
       if (active) setTrust(res);
     });
     return () => {
       active = false;
     };
-  }, [post.pubkey, identity?.pubkey]);
+  }, [displayPost.pubkey, identity?.pubkey]);
 
-  if (trust?.isQuarantined) {
+  if ((isRepost && !embeddedRepost) || trust?.isQuarantined) {
     return null;
   }
 
-  const isMe = identity?.pubkey === post.pubkey;
-  const isLocalGuide = post.pubkey === WELCOME_BOT_PUBKEY;
-  const authorLabel = formatHandle(profile?.name, post.pubkey);
+  const isMe = identity?.pubkey === displayPost.pubkey;
+  const isLocalGuide = displayPost.pubkey === WELCOME_BOT_PUBKEY;
+  const authorLabel = formatHandle(displayProfile?.name, displayPost.pubkey);
   const operatorProfile = trust?.verifiedOperator
     ? profilesMap.get(trust.verifiedOperator)
     : undefined;
@@ -132,7 +172,7 @@ export function PostCard({
     setReplyError(null);
     setReplying(true);
     try {
-      await mesh.publishPost(replyDraft, identity, { id: post.id, pubkey: post.pubkey });
+      await mesh.publishPost(replyDraft, identity, { id: displayPost.id, pubkey: displayPost.pubkey });
       setReplyDraft('');
       setShowReplies(true);
     } catch (err) {
@@ -144,18 +184,18 @@ export function PostCard({
 
   async function handleRepost() {
     if (!identity || reposted) return;
-    await mesh.publishRepost(post, identity);
+    await mesh.publishRepost(displayPost, identity);
     setReposted(true);
   }
 
   async function handleToggleFollow() {
     if (!identity || isMe) return;
-    await mesh.toggleFollow(post.pubkey, identity);
+    await mesh.toggleFollow(displayPost.pubkey, identity);
   }
 
   async function handleMuteAuthor() {
     if (!identity || isMe) return;
-    await addToLocalBlacklist(post.pubkey, 'pubkey');
+    await addToLocalBlacklist(displayPost.pubkey, 'pubkey');
     await mesh.syncMuteList(identity);
     setMutedHidden(true);
   }
@@ -168,8 +208,8 @@ export function PostCard({
 
   async function handleReport(category: ReportCategory) {
     if (!identity || isMe) return;
-    await mesh.publishReport(post.pubkey, category, identity, post.id);
-    await addToLocalBlacklist(post.pubkey, 'pubkey');
+    await mesh.publishReport(displayPost.pubkey, category, identity, displayPost.id);
+    await addToLocalBlacklist(displayPost.pubkey, 'pubkey');
     await mesh.syncMuteList(identity);
     setShowReportMenu(false);
     setFlaggedHidden(true);
@@ -186,14 +226,25 @@ export function PostCard({
   }
 
   const isSuspected = Boolean(trust?.suspectedAutomated && !expandedSuspect);
+  const isEffectiveBot = Boolean(
+    displayPost.is_bot || displayProfile?.bot || trust?.reclassifiedAsBot
+  );
 
   return (
     <li className="px-4 py-3.5 transition-colors hover:bg-zinc-900/40">
+      {isRepost && (
+        <div className="mb-1.5 flex items-center gap-1.5 pl-12 text-[11px] text-emerald-400/90">
+          <Repeat2 className="h-3 w-3 shrink-0" />
+          <span className="truncate">
+            Reposted by @{formatHandle(profile?.name, post.pubkey)} · {formatTime(post.created_at)}
+          </span>
+        </div>
+      )}
       <div className="flex items-start gap-3">
         <Avatar
-          pubkey={post.pubkey}
-          name={profile?.name}
-          isBot={Boolean(post.is_bot || profile?.bot)}
+          pubkey={displayPost.pubkey}
+          name={displayProfile?.name}
+          isBot={isEffectiveBot}
           size="md"
         />
 
@@ -202,7 +253,7 @@ export function PostCard({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="max-w-[12rem] truncate font-semibold text-zinc-100">{authorLabel}</span>
-          <span className="font-mono text-[11px] text-zinc-500">{shortKey(post.pubkey)}</span>
+          <span className="font-mono text-[11px] text-zinc-500">{shortKey(displayPost.pubkey)}</span>
 
           {isMe && (
             <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
@@ -210,7 +261,7 @@ export function PostCard({
             </span>
           )}
 
-          {(post.is_bot || profile?.bot) && (
+          {isEffectiveBot && (
             <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
               <Bot className="h-3 w-3" />
               BOT
@@ -224,18 +275,18 @@ export function PostCard({
             </span>
           )}
 
-          {post.pow_bits >= 16 && (
+          {displayPost.pow_bits >= 16 && (
             <span
               title="Spam-protection Proof of Work"
               className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400"
             >
-              PoW {post.pow_bits}b
+              PoW {displayPost.pow_bits}b
             </span>
           )}
 
           <span>·</span>
-          <time dateTime={new Date(post.created_at * 1000).toISOString()}>
-            {formatTime(post.created_at)}
+          <time dateTime={new Date(displayPost.created_at * 1000).toISOString()}>
+            {formatTime(displayPost.created_at)}
           </time>
         </div>
 
@@ -244,13 +295,13 @@ export function PostCard({
             type="button"
             onClick={handleToggleFollow}
             className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition ${
-              isFollowing
+              displayIsFollowing
                 ? 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300'
                 : 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
             }`}
           >
-            {isFollowing ? <UserMinus className="h-3 w-3" /> : <UserPlus className="h-3 w-3" />}
-            {isFollowing ? 'Following' : 'Follow'}
+            {displayIsFollowing ? <UserMinus className="h-3 w-3" /> : <UserPlus className="h-3 w-3" />}
+            {displayIsFollowing ? 'Following' : 'Follow'}
           </button>
         )}
       </div>
@@ -272,7 +323,7 @@ export function PostCard({
         </div>
       ) : (
         <p className="mt-1 whitespace-pre-wrap break-words text-[15px] leading-[1.45] text-zinc-100">
-          {post.content}
+          {displayPost.content}
         </p>
       )}
 
@@ -346,7 +397,7 @@ export function PostCard({
               <span>Mute</span>
             </button>
 
-            {profile?.bot && trust?.verifiedOperator && (
+            {displayProfile?.bot && trust?.verifiedOperator && (
               <button
                 type="button"
                 onClick={handleMuteOperatorBots}
