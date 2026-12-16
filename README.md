@@ -1,4 +1,4 @@
-# ZIRP P2P
+# ZIRP P2P Microblogging Network
 
 A serverless, browser-first, strictly text-only microblogging network built on Nostr NIP-01 events, sharded WebRTC gossip, Negentropy set reconciliation, a 2-hop Web of Trust, and a hardened Rust hybrid seed node.
 
