@@ -11,8 +11,12 @@ import {
   subscribeModPack,
   unsubscribeModPack,
 } from '../lib/moderation';
+import { isValidWssUrl, parseNip65Relays } from '../lib/relayStream';
 import {
+  ALLOWED_SHARD_COUNTS,
   APAC_BACKUP_ICE_SERVERS_TEXT,
+  DEFAULT_NOSTR_RELAYS,
+  DEFAULT_SHARD_COUNT,
   parseIceServersInput,
 } from '../lib/shards';
 import type { AppSettings } from '../types/nostr';
@@ -31,6 +35,60 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
   const [wsSavedMsg, setWsSavedMsg] = useState<string | null>(null);
   const [iceInput, setIceInput] = useState(settings.customIceServers ?? '');
   const [iceSavedMsg, setIceSavedMsg] = useState<string | null>(null);
+  const [nip65Input, setNip65Input] = useState(DEFAULT_NOSTR_RELAYS.join('\n'));
+  const [nip65Status, setNip65Status] = useState<string | null>(null);
+  const [nip65Publishing, setNip65Publishing] = useState(false);
+
+  const myNip65Event = useLiveQuery(
+    () =>
+      identity
+        ? db.events
+            .where('[pubkey+created_at]')
+            .between([identity.pubkey, 0], [identity.pubkey, Number.MAX_SAFE_INTEGER])
+            .filter((e) => e.kind === 10002)
+            .last()
+        : undefined,
+    [identity?.pubkey],
+    undefined
+  );
+
+  useEffect(() => {
+    if (myNip65Event) {
+      const parsed = parseNip65Relays(myNip65Event);
+      const combined = Array.from(new Set([...parsed.write, ...parsed.read]));
+      if (combined.length > 0) {
+        setNip65Input(combined.join('\n'));
+      }
+    }
+  }, [myNip65Event?.id]);
+
+  function clampInt(raw: string, fallback: number, min: number, max: number): number {
+    const n = parseInt(raw, 10);
+    if (Number.isNaN(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  }
+
+  async function handlePublishNip65() {
+    if (!identity || nip65Publishing) return;
+    setNip65Status(null);
+    const urls = nip65Input
+      .split(/\r?\n/)
+      .map((line) => isValidWssUrl(line))
+      .filter((u): u is string => Boolean(u));
+    if (urls.length === 0) {
+      setNip65Status('Enter at least one valid public wss:// relay URL.');
+      return;
+    }
+    setNip65Publishing(true);
+    try {
+      await mesh.publishRelayList(urls.slice(0, 12), identity);
+      setNip65Status(`Signed & published NIP-65 list (${Math.min(urls.length, 12)} relay(s)).`);
+    } catch (err) {
+      setNip65Status(err instanceof Error ? err.message : 'Failed to publish NIP-65 relay list');
+    } finally {
+      setNip65Publishing(false);
+    }
+  }
 
   useEffect(() => {
     setWsUrl(settings.wsRelayFallbackUrl ?? '');
@@ -110,6 +168,99 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
               className="h-4 w-4 accent-sky-500"
             />
           </label>
+
+          <label className="flex items-center justify-between gap-3">
+            <span className="text-zinc-300">
+              Strict multi-path 2-hop WoT (require 2+ mutual follows for strangers)
+            </span>
+            <input
+              type="checkbox"
+              checked={Boolean(settings.strictMultiPathWot)}
+              onChange={(e) => updateSettings({ strictMultiPathWot: e.target.checked })}
+              className="h-4 w-4 accent-sky-500"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-2.5 border-t border-zinc-800/80 pt-3 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="block text-[11px] text-zinc-400">Human PoW bits (8–24)</span>
+              <input
+                type="number"
+                min={8}
+                max={24}
+                value={settings.humanPowBits}
+                onChange={(e) =>
+                  updateSettings({ humanPowBits: clampInt(e.target.value, 16, 8, 24) })
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-zinc-400">Bot PoW bits (12–28)</span>
+              <input
+                type="number"
+                min={12}
+                max={28}
+                value={settings.botPowBits}
+                onChange={(e) =>
+                  updateSettings({ botPowBits: clampInt(e.target.value, 20, 12, 28) })
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-zinc-400">1-Hop Report Threshold</span>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={settings.wotReportThreshold1Hop}
+                onChange={(e) =>
+                  updateSettings({ wotReportThreshold1Hop: clampInt(e.target.value, 3, 1, 20) })
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-zinc-400">2-Hop Report Threshold</span>
+              <input
+                type="number"
+                min={2}
+                max={50}
+                value={settings.wotReportThreshold2Hop}
+                onChange={(e) =>
+                  updateSettings({ wotReportThreshold2Hop: clampInt(e.target.value, 10, 2, 50) })
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-zinc-400">Cache Cap (MB)</span>
+              <input
+                type="number"
+                min={10}
+                max={250}
+                value={settings.maxCacheMb ?? 50}
+                onChange={(e) =>
+                  updateSettings({ maxCacheMb: clampInt(e.target.value, 50, 10, 250) })
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-zinc-400">Retention (Days)</span>
+              <input
+                type="number"
+                min={1}
+                max={90}
+                value={settings.maxCacheDays}
+                onChange={(e) =>
+                  updateSettings({ maxCacheDays: clampInt(e.target.value, 30, 1, 90) })
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              />
+            </label>
+          </div>
         </div>
       </section>
 
@@ -251,6 +402,72 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
               people you follow—helpful for offline delivery and large follower counts. Private mute
               lists (kind: 10000) are never sent.
             </p>
+
+            <label className="mt-3 flex items-center justify-between gap-3">
+              <span className="text-zinc-300">
+                Relay-First / WebRTC-Assist mode (limit WebRTC to your own shard)
+              </span>
+              <input
+                type="checkbox"
+                disabled={!settings.enableHybridRelaySync}
+                checked={Boolean(settings.relayFirstMode)}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  void updateSettings({ relayFirstMode: enabled });
+                  void mesh.setRelayFirstMode(enabled);
+                }}
+                className="h-4 w-4 accent-sky-500 disabled:opacity-40"
+              />
+            </label>
+
+            <div className="mt-3 flex items-center justify-between gap-3">
+              <span className="text-zinc-300">Deterministic mesh shard count</span>
+              <select
+                value={settings.shardCount ?? DEFAULT_SHARD_COUNT}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  void updateSettings({ shardCount: next });
+                  void mesh.setShardCount(next);
+                }}
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              >
+                {ALLOWED_SHARD_COUNTS.map((n) => (
+                  <option key={n} value={n}>
+                    {n} shards
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="border-t border-zinc-800 pt-3">
+            <p className="font-medium text-zinc-200">NIP-65 Outbox Relay List (kind: 10002)</p>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              Declare your public <span className="font-mono">wss://</span> write/read relays so
+              followers with Hybrid Relay Sync discover your dedicated relay automatically.
+            </p>
+            <textarea
+              rows={3}
+              value={nip65Input}
+              onChange={(e) => setNip65Input(e.target.value)}
+              placeholder="wss://relay.yourdomain.example"
+              className="mt-2 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200 focus:border-sky-500 focus:outline-none"
+            />
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!identity || nip65Publishing}
+                onClick={handlePublishNip65}
+                className="rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30 disabled:opacity-40"
+              >
+                {nip65Publishing ? 'Signing…' : 'Sign & Publish NIP-65 Relay List'}
+              </button>
+              {nip65Status && (
+                <span role="status" aria-live="polite" className="text-[11px] text-sky-400">
+                  {nip65Status}
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="border-t border-zinc-800 pt-3">

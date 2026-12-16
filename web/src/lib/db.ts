@@ -45,6 +45,7 @@ export interface ModLabelRecord {
   id: string; // event id of kind: 1985
   moderator: string;
   targetPubkey: string;
+  targetEventId?: string;
   namespace: string; // L tag
   label: string; // l tag
   created_at: number;
@@ -92,6 +93,19 @@ export class TweeterDB extends Dexie {
       keystore: 'id',
       reports: 'id, reporter, targetPubkey, targetEventId, category',
       mod_labels: 'id, moderator, targetPubkey, namespace, label',
+      mod_packs: 'pubkey',
+      settings: 'id',
+    });
+    this.version(3).stores({
+      events:
+        'id, pubkey, kind, created_at, received_at, [pubkey+created_at], [pubkey+received_at], is_bot, reply_to, repost_of',
+      profiles: 'pubkey, bot, operator, updated_at',
+      follows: 'id, follower, target, hop, marker',
+      blacklist: 'key, type',
+      peer_scores: 'peerId, score, lastSeen',
+      keystore: 'id',
+      reports: 'id, reporter, targetPubkey, targetEventId, category',
+      mod_labels: 'id, moderator, targetPubkey, targetEventId, namespace, label',
       mod_packs: 'pubkey',
       settings: 'id',
     });
@@ -208,6 +222,45 @@ export async function runLruEviction(myPubkey?: string): Promise<number> {
     if (toDelete.length > 0) {
       await db.events.bulkDelete(toDelete);
       evicted += toDelete.length;
+    }
+  }
+
+  // 2b. Byte-size LRU eviction (default 50 MB) prioritizing unpinned non-1-hop events
+  const maxBytes = Math.max(1, settings.maxCacheMb ?? 50) * 1024 * 1024;
+  const remainingCount = await db.events.count();
+  if (remainingCount > 0) {
+    const ordered = await db.events.orderBy('created_at').toArray();
+    const estimateBytes = (ev: StoredEvent) =>
+      ev.content.length * 2 + ev.tags.length * 96 + 320;
+    let totalBytes = 0;
+    for (const ev of ordered) {
+      totalBytes += estimateBytes(ev);
+    }
+    if (totalBytes > maxBytes) {
+      const byteDeletes: string[] = [];
+      const byteDeleteSet = new Set<string>();
+      for (const ev of ordered) {
+        if (totalBytes <= maxBytes) break;
+        if (!isPinned(ev) && !pinnedPubkeys.has(ev.pubkey)) {
+          byteDeletes.push(ev.id);
+          byteDeleteSet.add(ev.id);
+          totalBytes -= estimateBytes(ev);
+        }
+      }
+      if (totalBytes > maxBytes) {
+        for (const ev of ordered) {
+          if (totalBytes <= maxBytes) break;
+          if (!isPinned(ev) && !byteDeleteSet.has(ev.id)) {
+            byteDeletes.push(ev.id);
+            byteDeleteSet.add(ev.id);
+            totalBytes -= estimateBytes(ev);
+          }
+        }
+      }
+      if (byteDeletes.length > 0) {
+        await db.events.bulkDelete(byteDeletes);
+        evicted += byteDeletes.length;
+      }
     }
   }
 

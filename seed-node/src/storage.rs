@@ -2,6 +2,8 @@ use crate::NostrEvent;
 use rusqlite::{params, Connection};
 use std::{path::Path, sync::Mutex};
 
+pub const DEFAULT_MAX_DB_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Thread-safe SQLite persistence layer for `seed-node` cached events and follow lists.
 pub struct SeedStorage {
     conn: Mutex<Connection>,
@@ -129,13 +131,48 @@ impl SeedStorage {
         Ok(events)
     }
 
+    fn used_bytes_in_conn(conn: &Connection) -> Result<u64, String> {
+        let page_count: u64 = conn
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .map_err(|e| format!("Failed to read page_count: {e}"))?;
+        let freelist_count: u64 = conn
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
+            .map_err(|e| format!("Failed to read freelist_count: {e}"))?;
+        let page_size: u64 = conn
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .map_err(|e| format!("Failed to read page_size: {e}"))?;
+        Ok(page_count.saturating_sub(freelist_count).saturating_mul(page_size))
+    }
+
+    /// Returns active SQLite storage bytes (`(page_count - freelist_count) * page_size`).
+    pub fn used_size_bytes(&self) -> Result<u64, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite connection mutex poisoned".to_string())?;
+        Self::used_bytes_in_conn(&conn)
+    }
+
     /// Persists a single Nostr event enforcing NIP-01 replaceable conflict resolution
     /// (`kind: 0, 3, 10002`) and caps stored rows to `max_events`, evicting non-`self_pubkey`
     /// rows first. Returns `true` if inserted, `false` if ignored as duplicate/stale.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_event_with_rules(
         &self,
         ev: &NostrEvent,
         max_events: usize,
+        self_pubkey: &str,
+    ) -> Result<bool, String> {
+        self.save_event_with_caps(ev, max_events, 0, self_pubkey)
+    }
+
+    /// Persists a single Nostr event enforcing NIP-01 replaceable rules, `max_events`, and `max_bytes`
+    /// SQLite byte cap while pinning `self_pubkey` rows first.
+    pub fn save_event_with_caps(
+        &self,
+        ev: &NostrEvent,
+        max_events: usize,
+        max_bytes: u64,
         self_pubkey: &str,
     ) -> Result<bool, String> {
         let created_at = i64::try_from(ev.created_at)
@@ -221,6 +258,25 @@ impl SeedStorage {
                         params![i64::try_from(rem).unwrap_or(i64::MAX)],
                     )
                     .map_err(|e| format!("Failed to prune remaining SQLite events: {e}"))?;
+                }
+            }
+        }
+
+        if max_bytes > 0 {
+            for _ in 0..32 {
+                if Self::used_bytes_in_conn(&tx)? <= max_bytes {
+                    break;
+                }
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM events WHERE seq IN (
+                             SELECT seq FROM events WHERE pubkey != ?1 ORDER BY seq ASC LIMIT 64
+                         )",
+                        params![self_pubkey],
+                    )
+                    .map_err(|e| format!("Failed to prune SQLite byte overflow: {e}"))?;
+                if deleted == 0 {
+                    break;
                 }
             }
         }
@@ -489,5 +545,29 @@ mod tests {
         assert!(storage
             .save_event_with_rules(&prof_tie_lower_id, 10, &self_pk)
             .unwrap());
+    }
+
+    #[test]
+    fn used_size_bytes_and_byte_cap_pruning_preserve_self_pubkey() {
+        let storage = SeedStorage::open_in_memory().unwrap();
+        let self_pk = "11".repeat(32);
+        let peer_pk = "22".repeat(32);
+
+        let mut self_ev = make_event("self1", 1_700_000_001, 1, "Pinned self event");
+        self_ev.pubkey = self_pk.clone();
+        assert!(storage.save_event_with_caps(&self_ev, 1000, 16_384, &self_pk).unwrap());
+
+        let big_body = "x".repeat(1200);
+        for idx in 1..=30u64 {
+            let mut peer_ev = make_event(&format!("p{idx}"), 1_700_000_010 + idx, 1, &big_body);
+            peer_ev.pubkey = peer_pk.clone();
+            assert!(storage.save_event_with_caps(&peer_ev, 1000, 16_384, &self_pk).unwrap());
+        }
+
+        let used = storage.used_size_bytes().unwrap();
+        assert!(used > 0);
+        let remaining = storage.load_events(1000).unwrap();
+        assert!(remaining.iter().any(|e| e.id == self_ev.id));
+        assert!(remaining.len() < 31);
     }
 }

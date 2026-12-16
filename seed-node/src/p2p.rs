@@ -3,7 +3,7 @@ use k256::schnorr::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::{
 use tracing::{info, warn};
 
 use crate::{
-    cache_and_broadcast_peer, has_forbidden_control_chars, is_hex64, sanitize_text,
+    cache_and_broadcast_peer, has_forbidden_control_chars, is_hex64, sanitize_text, GaugeGuard,
     NostrEvent, SeedState,
 };
 
@@ -520,11 +520,16 @@ fn sanitize_log_id(raw_id: &str) -> String {
         .collect()
 }
 
-fn parse_peer_event(raw: &str) -> Option<NostrEvent> {
+pub(crate) fn parse_peer_event(raw: &str) -> Option<NostrEvent> {
     if let Ok(ev) = serde_json::from_str::<NostrEvent>(raw) {
         return Some(ev);
     }
     if let Ok((tag, ev)) = serde_json::from_str::<(String, NostrEvent)>(raw) {
+        if tag == "EVENT" {
+            return Some(ev);
+        }
+    }
+    if let Ok((tag, _sub_id, ev)) = serde_json::from_str::<(String, String, NostrEvent)>(raw) {
         if tag == "EVENT" {
             return Some(ev);
         }
@@ -542,6 +547,10 @@ pub(crate) async fn handle_peer_text_with_limiter(
     state: &SeedState,
 ) -> bool {
     if raw.len() > MAX_PEER_FRAME_BYTES {
+        state
+            .metrics
+            .peer_events_rejected_invalid
+            .fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let Some(ev) = parse_peer_event(raw) else {
@@ -557,6 +566,10 @@ pub(crate) async fn handle_peer_text_with_limiter(
 
     if let Err(err) = verify_nostr_event(&ev) {
         warn!("Rejected peer event {}: {err}", sanitize_log_id(&ev.id));
+        state
+            .metrics
+            .peer_events_rejected_invalid
+            .fetch_add(1, Ordering::Relaxed);
         return false;
     }
 
@@ -569,6 +582,10 @@ pub(crate) async fn handle_peer_text_with_limiter(
                 .iter()
                 .any(|(pk, _)| pk == &ev.pubkey);
         if !is_trusted && count_leading_zero_bits(&ev.id) < state.min_peer_pow_bits {
+            state
+                .metrics
+                .peer_events_dropped_rate_or_pow
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
     }
@@ -576,6 +593,10 @@ pub(crate) async fn handle_peer_text_with_limiter(
     {
         let mut limiter = pubkey_limiter.lock().await;
         if !limiter.check_and_record(&ev.pubkey, Instant::now()) {
+            state
+                .metrics
+                .peer_events_dropped_rate_or_pow
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
     }
@@ -595,7 +616,14 @@ pub(crate) async fn handle_peer_text_with_limiter(
         return false;
     }
 
-    cache_and_broadcast_peer(state, ev).await
+    let accepted = cache_and_broadcast_peer(state, ev).await;
+    if accepted {
+        state
+            .metrics
+            .peer_events_accepted
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    accepted
 }
 
 #[cfg(test)]
@@ -647,6 +675,7 @@ async fn peer_gossip_loop(
         match tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false).await {
             Ok((ws, _)) => {
                 info!("Connected to peer seed {ws_url}");
+                let _guard = GaugeGuard::new(&state.metrics.connected_peer_seeds);
                 let (mut write, mut read) = ws.split();
                 while let Some(frame) = read.next().await {
                     match frame {
@@ -660,6 +689,10 @@ async fn peer_gossip_loop(
                                 }
                             }
                             if ingress_times.len() >= MAX_PEER_EVENTS_PER_MIN {
+                                state
+                                    .metrics
+                                    .peer_events_dropped_rate_or_pow
+                                    .fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
                             ingress_times.push_back(now);
@@ -991,5 +1024,18 @@ mod tests {
         }
         // Peer events must never be mirrored to public SEED_RELAYS
         assert!(relay_rx.try_recv().is_err());
+        assert_eq!(state.metrics.peer_events_accepted.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            state.metrics.peer_events_dropped_rate_or_pow.load(Ordering::Relaxed),
+            1
+        );
+
+        // 3-tuple NIP-01 ["EVENT", sub_id, event] relay frame parsing
+        let relay_key = SigningKey::random(&mut rand::rngs::OsRng);
+        let relay_ev = sign_custom_event(&relay_key, 1, now_secs(), vec![], "Relay follow sync");
+        let relay_frame = serde_json::to_string(&("EVENT", "seed-follows", &relay_ev)).unwrap();
+        assert_eq!(parse_peer_event(&relay_frame).unwrap().id, relay_ev.id);
+        assert!(handle_peer_text_with_limiter(&relay_frame, &seen, &limiter, &state).await);
+        assert_eq!(state.metrics.peer_events_accepted.load(Ordering::Relaxed), 3);
     }
 }

@@ -278,6 +278,7 @@ async function indexSideEffects(ev: NostrEvent, myPubkey?: string): Promise<void
 
   if (ev.kind === 1985) {
     const pTag = ev.tags.find((t) => t[0] === 'p' && /^[0-9a-f]{64}$/.test(t[1] ?? ''));
+    const eTag = ev.tags.find((t) => t[0] === 'e' && /^[0-9a-f]{64}$/.test(t[1] ?? ''));
     const nsTag = ev.tags.find((t) => t[0] === 'L' && t[1]);
     const lblTag = ev.tags.find((t) => t[0] === 'l' && t[1]);
     if (pTag && lblTag) {
@@ -285,6 +286,7 @@ async function indexSideEffects(ev: NostrEvent, myPubkey?: string): Promise<void
         id: ev.id,
         moderator: ev.pubkey,
         targetPubkey: pTag[1],
+        targetEventId: eTag?.[1],
         namespace: nsTag?.[1] ?? 'moderation',
         label: lblTag[1],
         created_at: ev.created_at,
@@ -359,9 +361,10 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
 
     const powBits = countLeadingZeroBits(ev.id);
     const profile = await db.profiles.get(ev.pubkey);
-    const isBot = isBotTaggedEvent(ev) || Boolean(profile?.bot);
+    let isBot = isBotTaggedEvent(ev) || Boolean(profile?.bot);
     const isSelf = Boolean(myPubkey && ev.pubkey === myPubkey);
     let suspectedAutomated = false;
+    let suppressReclassifiedBotGossip = false;
 
     // 7. Trust, Rate-Limit, PoW & Quarantine checks for remote events
     if (peerId !== 'local') {
@@ -374,6 +377,11 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
         rememberId(ev.id);
         rejectedCount++;
         continue;
+      }
+
+      if (trust.reclassifiedAsBot) {
+        isBot = true;
+        suppressReclassifiedBotGossip = trust.hop !== 1 && trust.hop !== 0;
       }
 
       const isDirectFollow = trust.hop === 1 || trust.hop === 0;
@@ -454,9 +462,10 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
         suspectedAutomated = behavioral.suspectedAutomated;
       }
 
-      // Never gossip private kind: 10000 mute lists or behaviorally flagged
-      // non-declared-bot non-self events back out to public shards
-      const suppressGossip = suspectedAutomated && !isBot && !isSelf;
+      // Never gossip private kind: 10000 mute lists, consensus-reclassified unlabeled bots,
+      // or behaviorally flagged non-declared-bot non-self events back out to public shards
+      const suppressGossip =
+        suppressReclassifiedBotGossip || (suspectedAutomated && !isBot && !isSelf);
       if (ev.kind !== 10000 && !suppressGossip) {
         accepted.push(ev);
       }

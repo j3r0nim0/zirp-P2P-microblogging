@@ -67,6 +67,10 @@ export interface AppSettings {
   wotReportThreshold2Hop: number;
   maxCacheEvents: number;
   maxCacheDays: number;
+  maxCacheMb?: number;
+  strictMultiPathWot?: boolean;
+  relayFirstMode?: boolean;
+  shardCount?: number;
   wsRelayFallbackUrl: string;
   useWsRelayFallback: boolean;
   customIceServers: string;
@@ -88,6 +92,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   wotReportThreshold2Hop: 10,
   maxCacheEvents: 50_000,
   maxCacheDays: 30,
+  maxCacheMb: 50,
+  strictMultiPathWot: false,
+  relayFirstMode: false,
+  shardCount: 16,
   wsRelayFallbackUrl: '',
   useWsRelayFallback: false,
   customIceServers: '',
