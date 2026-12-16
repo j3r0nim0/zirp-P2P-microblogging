@@ -5,6 +5,7 @@ import {
   buildNip65EventTemplate,
   chunkAuthors,
   isValidWssUrl,
+  normalizeWsFallbackUrl,
   parseNip65Relays,
 } from '../relayStream';
 import { validateEventEnvelope } from '../sanitizer';
@@ -81,6 +82,12 @@ describe('relayStream: parseNip65Relays & buildNip65EventTemplate', () => {
     expect(isValidWssUrl('wss://0.1.2.3/ws')).toBeNull();
     expect(isValidWssUrl('wss://localhost.:8787')).toBeNull();
     expect(isValidWssUrl('wss://Relay.Damus.IO:443/')).toBe('wss://relay.damus.io');
+
+    expect(normalizeWsFallbackUrl('wss://Relay.Damus.IO:443/', false)).toBe('wss://relay.damus.io');
+    expect(normalizeWsFallbackUrl('ws://remote.example.com:8787', true)).toBeNull();
+    expect(normalizeWsFallbackUrl('wss://192.168.1.1:8787', true)).toBeNull();
+    expect(normalizeWsFallbackUrl('ws://127.0.0.1:8787/ws', false)).toBeNull();
+    expect(normalizeWsFallbackUrl('ws://127.0.0.1:8787/ws', true)).toBe('ws://127.0.0.1:8787/ws');
   });
 
   it('returns empty lists for non-10002 events', () => {

@@ -93,6 +93,37 @@ export function isValidWssUrl(raw: string): string | null {
 }
 
 /**
+ * Validates and canonicalizes a manual WebSocket signaling fallback URL.
+ * Accepts public `wss://` relays everywhere, and permits `ws://127.0.0.1` /
+ * `ws://localhost` only when `allowLocalWs` is true (local development).
+ */
+export function normalizeWsFallbackUrl(
+  raw: string,
+  allowLocalWs = typeof window !== 'undefined' &&
+    (window.location.protocol === 'file:' ||
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1')
+): string | null {
+  const publicWss = isValidWssUrl(raw);
+  if (publicWss) return publicWss;
+  if (!allowLocalWs || typeof raw !== 'string') return null;
+
+  const trimmed = raw.trim();
+  if (!/^ws:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'ws:') return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') return null;
+    const portPart = parsed.port ? `:${parsed.port}` : '';
+    const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    return `ws://${parsed.hostname}${portPart}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Splits a list of author pubkeys into bounded chunks (default 50) for Nostr REQ filters.
  */
 export function chunkAuthors(authors: string[], chunkSize = 50): string[][] {

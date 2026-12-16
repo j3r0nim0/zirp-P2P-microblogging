@@ -1,5 +1,8 @@
 import { getEventHash } from 'nostr-tools';
 
+export const MAX_POW_BITS = 24;
+export const MAX_POW_ITERATIONS = 50_000_000;
+
 /**
  * Counts leading zero bits in a 64-char hex Nostr event ID (NIP-13).
  */
@@ -21,8 +24,8 @@ export function countLeadingZeroBits(hexId: string): number {
 }
 
 /**
- * Mines a NIP-13 Proof-of-Work nonce tag until the event ID meets targetBits.
- * Intended to run inside the Dedicated Web Worker.
+ * Mines a NIP-13 Proof-of-Work nonce tag until the event ID meets clamped targetBits (max 24)
+ * or throws if the hard iteration ceiling is reached.
  */
 export function mineNip13Nonce(
   unsigned: {
@@ -34,21 +37,24 @@ export function mineNip13Nonce(
   },
   targetBits: number
 ): { tags: string[][]; id: string; bits: number } {
-  if (targetBits <= 0) {
+  const clampedBits = !Number.isFinite(targetBits)
+    ? 0
+    : Math.min(MAX_POW_BITS, Math.max(0, Math.floor(targetBits)));
+
+  if (clampedBits <= 0) {
     const id = getEventHash(unsigned);
     return { tags: unsigned.tags, id, bits: countLeadingZeroBits(id) };
   }
 
   const baseTags = unsigned.tags.filter((t) => t[0] !== 'nonce');
-  let nonce = 0;
-
-  while (true) {
-    const tags = [...baseTags, ['nonce', String(nonce), String(targetBits)]];
+  for (let nonce = 0; nonce < MAX_POW_ITERATIONS; nonce++) {
+    const tags = [...baseTags, ['nonce', String(nonce), String(clampedBits)]];
     const id = getEventHash({ ...unsigned, tags });
     const bits = countLeadingZeroBits(id);
-    if (bits >= targetBits) {
+    if (bits >= clampedBits) {
       return { tags, id, bits };
     }
-    nonce++;
   }
+
+  throw new Error('NIP-13 PoW mining exceeded iteration budget');
 }

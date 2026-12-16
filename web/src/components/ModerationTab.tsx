@@ -11,7 +11,7 @@ import {
   subscribeModPack,
   unsubscribeModPack,
 } from '../lib/moderation';
-import { isValidWssUrl, parseNip65Relays } from '../lib/relayStream';
+import { isValidWssUrl, normalizeWsFallbackUrl, parseNip65Relays } from '../lib/relayStream';
 import {
   ALLOWED_SHARD_COUNTS,
   APAC_BACKUP_ICE_SERVERS_TEXT,
@@ -491,7 +491,22 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
               <button
                 type="button"
                 onClick={() => {
-                  void updateSettings({ wsRelayFallbackUrl: wsUrl });
+                  const trimmed = wsUrl.trim();
+                  if (!trimmed) {
+                    void updateSettings({ wsRelayFallbackUrl: '', useWsRelayFallback: false });
+                    setWsUrl('');
+                    setWsSavedMsg('Cleared fallback URL.');
+                    return;
+                  }
+                  const valid = normalizeWsFallbackUrl(trimmed);
+                  if (!valid) {
+                    setWsSavedMsg(
+                      'Enter a valid public wss:// relay URL (or ws://127.0.0.1 in local dev).'
+                    );
+                    return;
+                  }
+                  setWsUrl(valid);
+                  void updateSettings({ wsRelayFallbackUrl: valid });
                   setWsSavedMsg('Saved! Reload tab to apply.');
                 }}
                 className="shrink-0 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"

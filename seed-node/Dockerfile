@@ -1,9 +1,10 @@
 FROM rust:1.84-slim AS builder
 WORKDIR /app
-COPY Cargo.toml ./
-RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release --locked && rm -rf src target/release/deps/zirp_seed_node*
 COPY src ./src
-RUN touch src/main.rs && cargo build --release && mkdir -p -m 0700 /out-data
+RUN touch src/main.rs && cargo build --release --locked && mkdir -p -m 0700 /out-data
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 ENV LISTEN_ADDR=0.0.0.0:8787

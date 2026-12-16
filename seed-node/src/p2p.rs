@@ -678,17 +678,6 @@ pub(crate) async fn handle_peer_text_with_limiter(
         }
     }
 
-    {
-        let mut limiter = pubkey_limiter.lock().await;
-        if !limiter.check_and_record(&ev.pubkey, Instant::now()) {
-            state
-                .metrics
-                .peer_events_dropped_rate_or_pow
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-    }
-
     if let Err(err) = verify_nostr_event(&ev) {
         warn!("Rejected peer event {}: {err}", sanitize_log_id(&ev.id));
         state
@@ -707,6 +696,17 @@ pub(crate) async fn handle_peer_text_with_limiter(
                 .iter()
                 .any(|(pk, _)| pk == &ev.pubkey);
         if !is_trusted && count_leading_zero_bits(&ev.id) < state.min_peer_pow_bits {
+            state
+                .metrics
+                .peer_events_dropped_rate_or_pow
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    }
+
+    {
+        let mut limiter = pubkey_limiter.lock().await;
+        if !limiter.check_and_record(&ev.pubkey, Instant::now()) {
             state
                 .metrics
                 .peer_events_dropped_rate_or_pow
@@ -1209,5 +1209,26 @@ mod tests {
                 "Expected kind: 10002 to reject {bad_relay}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn forged_invalid_signatures_do_not_exhaust_victim_pubkey_rate_limit() {
+        let state = test_state();
+        let seen = Mutex::new(SeenIds::new(100));
+        let limiter = Mutex::new(PubkeyRateLimiter::new(100, 1));
+        let victim_key = SigningKey::random(&mut rand::rngs::OsRng);
+
+        // 5 invalid-signature frames claiming victim's pubkey must be rejected without consuming quota
+        for i in 0..5 {
+            let mut forged = sign_custom_event(&victim_key, 1, now_secs(), vec![], &format!("Bogus {i}"));
+            forged.sig = "0".repeat(128);
+            let raw = serde_json::to_string(&forged).unwrap();
+            assert!(!handle_peer_text_with_limiter(&raw, &seen, &limiter, &state).await);
+        }
+
+        // Honest victim's first real signed event still succeeds
+        let real_ev = sign_custom_event(&victim_key, 1, now_secs(), vec![], "Real victim post");
+        let real_raw = serde_json::to_string(&real_ev).unwrap();
+        assert!(handle_peer_text_with_limiter(&real_raw, &seen, &limiter, &state).await);
     }
 }

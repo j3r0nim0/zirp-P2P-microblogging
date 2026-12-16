@@ -155,11 +155,11 @@ export function BotsTab({
                 </div>
 
                 {identity && (
-                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                  <div className="flex shrink-0 flex-col items-stretch gap-1.5">
                     <button
                       type="button"
                       onClick={() => mesh.toggleFollow(bot.pubkey, identity)}
-                      className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      className={`inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition ${
                         isFollowing
                           ? 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300'
                           : 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
@@ -172,7 +172,7 @@ export function BotsTab({
                     <button
                       type="button"
                       onClick={() => mesh.setBotOperatorClaim(bot.pubkey, !isClaimedByMe, identity)}
-                      className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                      className={`inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition ${
                         isClaimedByMe
                           ? 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300'
                           : pointsToMe
