@@ -836,7 +836,7 @@ mod tests {
             &key,
             1,
             now,
-            vec![vec!["t".to_string(), "tweeter".to_string()]],
+            vec![vec!["t".to_string(), "zirp".to_string()]],
             "Pure text peer gossip test.",
         );
         assert!(verify_nostr_event(&valid_note).is_ok());

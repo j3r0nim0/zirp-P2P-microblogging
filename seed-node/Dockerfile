@@ -12,6 +12,6 @@ ENV SEED_DB_FILE=/data/seed-node.db
 USER 65532:65532
 WORKDIR /data
 COPY --from=builder --chown=65532:65532 /out-data /data
-COPY --from=builder /app/target/release/tweeter-seed-node /usr/local/bin/tweeter-seed-node
+COPY --from=builder /app/target/release/zirp-seed-node /usr/local/bin/zirp-seed-node
 EXPOSE 8787
-ENTRYPOINT ["/usr/local/bin/tweeter-seed-node"]
+ENTRYPOINT ["/usr/local/bin/zirp-seed-node"]

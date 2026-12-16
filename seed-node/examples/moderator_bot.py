@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency NIP-32 Moderator CLI for Project Tweeter Seed Node.
+"""Zero-dependency NIP-32 Moderator CLI for ZIRP Seed Node.
 
 Publishes signed NIP-32 (kind: 1985) label events via POST /label on the
 local Seed Node (127.0.0.1:8787) so subscribers to this node's pubkey

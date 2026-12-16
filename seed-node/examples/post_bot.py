@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal zero-dependency Python client for the Project Tweeter Hybrid Seed Node.
+"""Minimal zero-dependency Python client for the ZIRP Hybrid Seed Node.
 
 Usage:
   export SEED_API_TOKEN="dev-local-token"
@@ -43,7 +43,7 @@ def api_request(host: str, path: str, token: str, payload: dict | None = None) -
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Publish plain-text bot posts to a local Tweeter Seed Node.")
+    parser = argparse.ArgumentParser(description="Publish plain-text bot posts to a local ZIRP Seed Node.")
     parser.add_argument("message", nargs="?", help="Plain-text post content (<= 500 chars, no links).")
     parser.add_argument("--stdin", action="store_true", help="Read post content from standard input.")
     parser.add_argument("--events", action="store_true", help="Fetch recent cached events from GET /events.")

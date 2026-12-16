@@ -3,14 +3,14 @@ import { AlertTriangle, Bot, Download, HelpCircle, Radio, Shield } from 'lucide-
 export function AboutFaqTab() {
   return (
     <div className="space-y-5 p-4 text-[13px] leading-relaxed text-zinc-300">
-      {/* About Tweeter */}
+      {/* About ZIRP P2P */}
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
         <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
           <Radio className="h-4 w-4 text-sky-400" />
-          <h2>About Tweeter P2P</h2>
+          <h2>About ZIRP P2P</h2>
         </div>
         <p className="mt-2 text-zinc-300">
-          Tweeter P2P is a serverless, browser-first, strictly text-only microblogging network. There
+          ZIRP P2P is a serverless, browser-first, strictly text-only microblogging network. There
           is no central database, no company server, and no account sign-up. Your{' '}
           <span className="font-mono text-zinc-200">secp256k1</span> keypair and posts live locally
           in your browser&apos;s <span className="font-mono text-zinc-200">IndexedDB</span>, while
@@ -101,7 +101,7 @@ export function AboutFaqTab() {
         <dl className="mt-3 space-y-3">
           <div>
             <dt className="font-semibold text-zinc-100">
-              Can I install Tweeter as a PWA (Progressive Web App)?
+              Can I install ZIRP P2P as a PWA (Progressive Web App)?
             </dt>
             <dd className="mt-0.5 text-zinc-400">
               Yes. When opened over <span className="font-mono text-zinc-300">https://</span> (such
@@ -170,18 +170,18 @@ export function AboutFaqTab() {
           <h2>Portable Offline Mirror (Email / AirDrop)</h2>
         </div>
         <p className="mt-2 text-zinc-400">
-          Download a self-contained single-file copy (<span className="font-mono text-zinc-300">tweeter.html</span>)
+          Download a self-contained single-file copy (<span className="font-mono text-zinc-300">zirp.html</span>)
           to share via AirDrop, email, or USB. Opening a local file starts a fresh browser storage—paste
           your <span className="font-mono text-zinc-300">nsec</span> in Identity &amp; Profile to
           restore your account.
         </p>
         <a
-          href="/tweeter.html"
-          download="tweeter.html"
+          href="/zirp.html"
+          download="zirp.html"
           className="mt-3 inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-sky-500/50 hover:text-sky-300"
         >
           <Download className="h-3.5 w-3.5 text-sky-400" />
-          Download Offline App (tweeter.html)
+          Download Offline App (zirp.html)
         </a>
       </section>
     </div>

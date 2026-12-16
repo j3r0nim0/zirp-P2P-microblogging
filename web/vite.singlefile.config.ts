@@ -7,7 +7,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
 /**
- * Post-processes dist-single/index.html so the standalone tweeter.html file
+ * Post-processes dist-single/index.html so the standalone zirp.html file
  * has the crypto Web Worker inlined as a Blob URL (allowed by worker-src blob:)
  * and uses strict SHA-256 script CSP hashes instead of 'unsafe-inline'.
  */

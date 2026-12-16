@@ -1,7 +1,7 @@
 services:
   seed-node:
     build: .
-    container_name: tweeter-seed-node
+    container_name: zirp-seed-node
     restart: unless-stopped
     read_only: true
     cap_drop:

@@ -502,7 +502,7 @@ fn sign_bot_event_with_tags(
 ) -> Result<NostrEvent, &'static str> {
     let mut tags = vec![
         vec!["bot".to_string(), "true".to_string()],
-        vec!["t".to_string(), "tweeter-bot".to_string()],
+        vec!["t".to_string(), "zirp-bot".to_string()],
     ];
 
     if let Some(eid) = reply_to_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -624,7 +624,7 @@ fn build_bot_profile_event_with_overrides(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            std::env::var("SEED_BOT_NAME").unwrap_or_else(|_| "TweeterSeedBot".to_string())
+            std::env::var("SEED_BOT_NAME").unwrap_or_else(|_| "ZirpSeedBot".to_string())
         });
     let raw_about = about_override
         .map(str::trim)
@@ -632,9 +632,9 @@ fn build_bot_profile_event_with_overrides(
         .map(str::to_string)
         .unwrap_or_else(|| {
             std::env::var("SEED_BOT_ABOUT")
-                .unwrap_or_else(|_| "Automated plain-text feed from a Project Tweeter seed node.".to_string())
+                .unwrap_or_else(|_| "Automated plain-text feed from a ZIRP P2P seed node.".to_string())
         });
-    let name = sanitize_text(&raw_name).unwrap_or_else(|_| "TweeterSeedBot".to_string());
+    let name = sanitize_text(&raw_name).unwrap_or_else(|_| "ZirpSeedBot".to_string());
     let about = sanitize_text(&raw_about)
         .unwrap_or_else(|_| "Automated plain-text feed.".to_string());
 
@@ -661,7 +661,7 @@ fn build_bot_profile_event_with_overrides(
         0,
         vec![
             vec!["bot".to_string(), "true".to_string()],
-            vec!["t".to_string(), "tweeter-bot".to_string()],
+            vec!["t".to_string(), "zirp-bot".to_string()],
         ],
         content,
     )
@@ -824,7 +824,7 @@ async fn dashboard(
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
-  <title>Tweeter Hybrid Seed Node</title>
+  <title>ZIRP Hybrid Seed Node</title>
   <style>
     body {{ font-family: system-ui, sans-serif; background: #09090b; color: #f4f4f5; padding: 2rem; max-width: 720px; margin: 0 auto; }}
     code {{ background: #18181b; padding: 0.2rem 0.4rem; border-radius: 4px; font-size: 0.85rem; word-break: break-all; }}
@@ -836,7 +836,7 @@ async fn dashboard(
   </style>
 </head>
 <body>
-  <h1>Tweeter Hybrid Seed Node</h1>
+  <h1>ZIRP Hybrid Seed Node</h1>
   <div class="card">
     <p><strong>Status:</strong> Running (localhost-only API)</p>
     <p><strong>Bot npub:</strong> <code>{}</code></p>
@@ -893,7 +893,12 @@ async fn info_endpoint(
         .ok()
         .and_then(Result::ok)
         .unwrap_or(0);
-    let invite_url = format!("https://tweeter.kabam.io/?follow={}", state.npub);
+    let base_url = std::env::var("SEED_PUBLIC_APP_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://zirp.kabam.io".to_string());
+    let invite_url = format!("{base_url}/?follow={}", state.npub);
     Ok(Json(InfoResponse {
         pubkey_hex: state.pubkey_hex.clone(),
         npub: state.npub.clone(),
@@ -1526,7 +1531,7 @@ mod tests {
             ev.tags,
             vec![
                 vec!["bot".to_string(), "true".to_string()],
-                vec!["t".to_string(), "tweeter-bot".to_string()],
+                vec!["t".to_string(), "zirp-bot".to_string()],
             ]
         );
 
@@ -1625,7 +1630,7 @@ mod tests {
         let mut nonce = [0u8; 8];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let temp_path = std::env::temp_dir().join(format!(
-            "tweeter-seed-keytest-{}.key",
+            "zirp-seed-keytest-{}.key",
             hex::encode(nonce)
         ));
         let _ = fs::remove_file(&temp_path);

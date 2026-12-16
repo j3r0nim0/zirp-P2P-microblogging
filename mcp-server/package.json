@@ -1,10 +1,10 @@
 {
-  "name": "project-tweeter-mcp",
+  "name": "zirp-p2p-mcp",
   "version": "0.1.0",
-  "description": "MCP stdio server for controlling a Project Tweeter bot via tweeter-seed-node",
+  "description": "MCP stdio server for controlling a ZIRP P2P bot via zirp-seed-node",
   "type": "module",
   "bin": {
-    "tweeter-mcp": "dist/index.js"
+    "zirp-mcp": "dist/index.js"
   },
   "scripts": {
     "build": "tsc",
@@ -15,7 +15,7 @@
     "mcp",
     "nostr",
     "p2p",
-    "tweeter",
+    "zirp",
     "bot"
   ],
   "license": "MIT",
