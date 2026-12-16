@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tweeter-p2p-shell-v2';
+const CACHE_NAME = 'zirp-p2p-shell-v1';
 const APP_SHELL = [
   '/',
   '/index.html',

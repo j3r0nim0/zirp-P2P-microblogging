@@ -32,7 +32,7 @@ function createValidEnvelope(overrides: Partial<NostrEvent> = {}): NostrEvent {
     created_at: Math.floor(Date.now() / 1000),
     kind: 1,
     tags: [],
-    content: 'Hello from Project Tweeter!',
+    content: 'Hello from ZIRP P2P!',
     sig: 'c'.repeat(128),
     ...overrides,
   };
@@ -162,7 +162,7 @@ describe('pow: countLeadingZeroBits & mineNip13Nonce', () => {
       pubkey: '1'.repeat(64),
       created_at: Math.floor(Date.now() / 1000),
       kind: 1,
-      tags: [['t', 'tweeter']],
+      tags: [['t', 'zirp']],
       content: 'Proof-of-work post',
     };
 
@@ -317,7 +317,7 @@ describe('overlay: bounded-degree scaling', () => {
     expect(normalizeShardCount(64)).toBe(64);
     expect(normalizeShardCount(256)).toBe(256);
     expect(normalizeShardCount(99)).toBe(16);
-    expect(getAuthorShard('a'.repeat(64), 64)).toMatch(/^tweeter-shard-\d+$/);
+    expect(getAuthorShard('a'.repeat(64), 64)).toMatch(/^zirp-shard-\d+$/);
   });
 
   it('prioritizes my shard first, ranks by follow density, and caps at MAX_ACTIVE_SHARDS', () => {

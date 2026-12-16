@@ -162,7 +162,7 @@ export function buildNip65EventTemplate(
 }
 
 function makeSubId(): string {
-  return `tweeter-stream-${Math.random().toString(36).slice(2, 10)}`;
+  return `zirp-stream-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /**

@@ -98,7 +98,7 @@ export class SeedNodeClient {
     if (init.auth !== false) {
       if (!this.apiToken) {
         throw new Error(
-          'SEED_API_TOKEN is not set. Pass it in MCP server env matching tweeter-seed-node.'
+          'SEED_API_TOKEN is not set. Pass it in MCP server env matching zirp-seed-node.'
         );
       }
       headers.Authorization = `Bearer ${this.apiToken}`;

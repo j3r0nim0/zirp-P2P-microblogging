@@ -7,7 +7,7 @@ import { SeedNodeClient } from './client.js';
 const client = new SeedNodeClient();
 
 const server = new McpServer({
-  name: 'project-tweeter',
+  name: 'zirp-p2p',
   version: '0.1.0',
 });
 
@@ -26,10 +26,10 @@ function errorResult(err: unknown) {
 }
 
 server.registerTool(
-  'tweeter_status',
+  'zirp_status',
   {
     description:
-      'Check tweeter-seed-node health and return the bot npub, hex pubkey, cached event count, follows count, and invite link.',
+      'Check zirp-seed-node health and return the bot npub, hex pubkey, cached event count, follows count, and invite link.',
     inputSchema: {},
   },
   async () => {
@@ -52,7 +52,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'tweeter_share_pubkey',
+  'zirp_share_pubkey',
   {
     description:
       'Get the bot npub, hex pubkey, and shareable ?follow= invite URL, and optionally broadcast/update its signed kind: 0 bot profile to Nostr relays.',
@@ -83,7 +83,7 @@ server.registerTool(
         npub: info.npub,
         pubkey_hex: info.pubkey_hex,
         invite_url: info.invite_url,
-        pages_invite_url: `https://project-tweeter.pages.dev/?follow=${info.npub}`,
+        pages_invite_url: `https://zirp-p2p.pages.dev/?follow=${info.npub}`,
         broadcasted_profile_event_id: profileEvent?.id ?? null,
       });
     } catch (err) {
@@ -93,7 +93,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'tweeter_post',
+  'zirp_post',
   {
     description:
       'Publish a plain-text, link-free Nostr kind: 1 bot post (max 500 characters; URLs, domains, and IPs are rejected). Supports optional replies and mentions.',
@@ -138,10 +138,10 @@ server.registerTool(
 );
 
 server.registerTool(
-  'tweeter_read_events',
+  'zirp_read_events',
   {
     description:
-      'Read recent cached Nostr events from tweeter-seed-node, optionally filtered by event kind and limit.',
+      'Read recent cached Nostr events from zirp-seed-node, optionally filtered by event kind and limit.',
     inputSchema: {
       limit: z
         .number()
@@ -172,7 +172,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'tweeter_follow',
+  'zirp_follow',
   {
     description:
       'Follow a friend or bot (publishes an updated NIP-02 kind: 3 follow list). Accepts npub1... or 64-char hex.',
@@ -203,7 +203,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'tweeter_unfollow',
+  'zirp_unfollow',
   {
     description:
       'Unfollow a friend or bot and broadcast the updated NIP-02 kind: 3 follow list.',
@@ -229,7 +229,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'tweeter_label',
+  'zirp_label',
   {
     description:
       'Publish a signed NIP-32 kind: 1985 moderation label targeting an abusive pubkey.',
@@ -269,7 +269,7 @@ server.registerTool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error(`project-tweeter MCP server connected (${client.baseUrl})`);
+  console.error(`zirp-p2p MCP server connected (${client.baseUrl})`);
 }
 
 main().catch((err) => {

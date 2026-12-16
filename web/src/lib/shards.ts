@@ -59,7 +59,7 @@ export function parseIceServersInput(raw: string): RTCIceServer[] {
 
 /**
  * Deterministic shard index for an author pubkey to prevent room explosion.
- * Maps authors into 16 deterministic shards (`tweeter-shard-0..15`), while the
+ * Maps authors into 16 deterministic shards (`zirp-shard-0..15`), while the
  * bounded-degree overlay limits how many shards and peers each tab connects to.
  */
 export function getAuthorShard(pubkey: string, shardCount = DEFAULT_SHARD_COUNT): string {
@@ -67,10 +67,10 @@ export function getAuthorShard(pubkey: string, shardCount = DEFAULT_SHARD_COUNT)
   for (let i = 0; i < pubkey.length; i++) {
     hash = (hash * 31 + pubkey.charCodeAt(i)) >>> 0;
   }
-  return `tweeter-shard-${hash % shardCount}`;
+  return `zirp-shard-${hash % shardCount}`;
 }
 
-export const GLOBAL_LOBBY_SHARD = 'tweeter-lobby-v1';
+export const GLOBAL_LOBBY_SHARD = 'zirp-lobby-v1';
 
 export interface RelaySyncFilterParams {
   since: number;
@@ -83,7 +83,7 @@ export interface RelaySyncFilterParams {
 
 /**
  * Builds Nostr REQ filter objects for relay polling and streaming. Always includes
- * bot posts (`#t: ['tweeter-bot']`) and subscribed NIP-32 mod packs, and optionally
+ * bot posts (`#t: ['zirp-bot']`) and subscribed NIP-32 mod packs, and optionally
  * adds chunked batches of <=50 followed human authors when Hybrid Nostr Relay Sync
  * is enabled (including NIP-65 `kind: 10002` relay lists).
  */
@@ -96,7 +96,7 @@ export function buildRelaySyncFilters({
   excludePubkeys = [],
 }: RelaySyncFilterParams): Record<string, unknown>[] {
   const filters: Record<string, unknown>[] = [
-    { kinds: [0, 1], '#t': ['tweeter-bot'], since, limit: 100 },
+    { kinds: [0, 1], '#t': ['zirp-bot'], since, limit: 100 },
   ];
 
   if (modPackPubkeys.length > 0) {

@@ -40,9 +40,9 @@ import type {
   WorkerResponse,
 } from '../types/nostr';
 
-const APP_ID = 'project-tweeter-p2p-v1';
-const LEADER_LOCK_NAME = 'project-tweeter-mesh-leader-v1';
-const BROADCAST_CHANNEL_NAME = 'project-tweeter-tabs-v1';
+const APP_ID = 'zirp-p2p-v1';
+const LEADER_LOCK_NAME = 'zirp-p2p-mesh-leader-v1';
+const BROADCAST_CHANNEL_NAME = 'zirp-p2p-tabs-v1';
 const MAX_BATCH_EVENTS = 12;
 const PEER_BAN_THRESHOLD = -10;
 const PEER_BAN_DURATION_MS = 15 * 60 * 1000;
@@ -460,7 +460,7 @@ class MeshController {
   ): Promise<NostrEvent[]> {
     return new Promise((resolve) => {
       const collected: NostrEvent[] = [];
-      const subId = `tweeter-${Math.random().toString(36).slice(2, 10)}`;
+      const subId = `zirp-${Math.random().toString(36).slice(2, 10)}`;
       let settled = false;
       let ws: WebSocket | null = null;
 
@@ -834,7 +834,7 @@ class MeshController {
 
   /**
    * Fetches signed bot profiles (kind: 0), bot posts (kind: 1) tagged
-   * `#t: ['tweeter-bot']`, subscribed NIP-32 mod pack labels (kind: 1985),
+   * `#t: ['zirp-bot']`, subscribed NIP-32 mod pack labels (kind: 1985),
    * and (when Hybrid Relay Sync is enabled) followed human events from active
    * Nostr relays independently so one dead relay never blocks others.
    */

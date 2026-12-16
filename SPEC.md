@@ -195,7 +195,7 @@ Enforced deterministically on every receiving client. Exceeding any cap results 
 ## 8. Frontend Architecture & Phased Build Plan
 
 ### 8.1 Tech Stack
-* **Browser SPA (`web/`):** Vite + TypeScript + React 19 + Tailwind CSS + Dexie, deployed as static assets (Cloudflare Pages / IPFS / portable single-file `tweeter.html` PWA).
+* **Browser SPA (`web/`):** Vite + TypeScript + React 19 + Tailwind CSS + Dexie, deployed as static assets (Cloudflare Pages / IPFS / portable single-file `zirp.html` PWA).
 * **Browser Worker & Mesh:** Dedicated Web Worker (`crypto.worker.ts`) running `nostr-tools`, NIP-44, NIP-13 PoW, sanitizer checks, and `dexie` writes, paired with single-leader `MeshController` (`trystero` WebRTC `scale()`, Negentropy sync, and `RelayStreamManager` streaming `wss://` sockets).
 * **Hybrid Seed Daemon (`seed-node/`) & Bot SDK (`mcp-server/`):** Rust (`axum`, `tokio-tungstenite` with `rustls`/`ring`, `k256` BIP-340 Schnorr, `rusqlite`) packaged as a distroless read-only Docker image, paired with an MCP stdio server and Python/Bun bot templates.
 
