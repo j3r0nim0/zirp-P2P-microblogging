@@ -3,11 +3,16 @@
   "version": "0.1.0",
   "description": "MCP stdio server for controlling a ZIRP P2P bot via zirp-seed-node",
   "type": "module",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "bin": {
     "zirp-mcp": "dist/index.js"
   },
   "scripts": {
     "build": "tsc",
+    "prepublishOnly": "npm run build && npm test",
     "start": "node dist/index.js",
     "test": "vitest run"
   },
