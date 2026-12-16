@@ -227,22 +227,26 @@ export default function App() {
   );
 
   useEffect(() => {
-    loadOrCreateIdentity().then(async (id) => {
-      await seedWelcomeBotIfFirstRun(id.pubkey);
-      setIdentity(id);
-      mesh.setMyPubkey(id.pubkey);
+    loadOrCreateIdentity()
+      .then(async (id) => {
+        await seedWelcomeBotIfFirstRun(id.pubkey);
+        setIdentity(id);
+        mesh.setMyPubkey(id.pubkey);
 
-      // Parse shareable ?follow=<npub> link into a confirmation prompt (never auto-sign!)
-      const params = new URLSearchParams(window.location.search);
-      const followParam = params.get('follow');
-      if (followParam) {
-        const target = decodePubkeyInput(followParam);
-        if (target && target !== id.pubkey) {
-          setPendingFollowPubkey(target);
+        // Parse shareable ?follow=<npub> link into a confirmation prompt (never auto-sign!)
+        const params = new URLSearchParams(window.location.search);
+        const followParam = params.get('follow');
+        if (followParam) {
+          const target = decodePubkeyInput(followParam);
+          if (target && target !== id.pubkey) {
+            setPendingFollowPubkey(target);
+          }
+          window.history.replaceState({}, '', window.location.pathname);
         }
-        window.history.replaceState({}, '', window.location.pathname);
-      }
-    });
+      })
+      .catch((err) => {
+        console.error('Failed to initialize local identity:', err);
+      });
     mesh.start();
     const unsubStatus = mesh.onStatus(setMeshStatus);
     const unsubPurged = mesh.onPurged(() => {

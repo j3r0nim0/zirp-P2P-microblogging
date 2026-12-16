@@ -29,8 +29,9 @@ const FORBIDDEN_UNICODE_RE = /[\p{Cc}\p{Cf}\u{E0000}-\u{E007F}]/gu;
 
 // Strict zero-link / zero-pointer patterns using explicit ASCII classes for 1:1 Rust parity
 const FORBIDDEN_LINK_PATTERNS: RegExp[] = [
-  /https?:\/\//i,
+  /[A-Za-z][A-Za-z0-9+.-]{1,15}:\/\//,
   /(?:^|[^A-Za-z0-9])(?:magnet|ipfs|ipns|ftp|ftps|ws|wss|file|data|javascript|vbscript|mailto|tel):/i,
+  /(?:^|[^A-Za-z0-9])(?:sms|bitcoin|lightning|ethereum|solana|nostr|web\+nostr|geo):[A-Za-z0-9+?/]+/i,
   /(?:^|[^A-Za-z0-9])www\./i,
   /\.onion(?:$|[^A-Za-z0-9])/i,
   /(?:\[\s*(?:dot|\.)\s*\]|\(\s*(?:dot|\.)\s*\)|\{\s*(?:dot|\.)\s*\}|[ \t]+dot[ \t]+)/i,
@@ -39,7 +40,7 @@ const FORBIDDEN_LINK_PATTERNS: RegExp[] = [
   /(?:^|[^0-9])(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(?:$|[^0-9])/,
   // Bracketed and bare IPv6 literals
   /\[[0-9A-Fa-f:]*:[0-9A-Fa-f:]*\]/,
-  /(?:^|[^0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})(?:$|[^0-9A-Fa-f:])/,
+  /(?:^|[^0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:)(?:$|[^0-9A-Fa-f:])/,
   // General domain.tld & punycode (xn--) matching
   /(?:^|[^A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.(?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,32})(?:$|[^A-Za-z0-9])/i,
 ];
