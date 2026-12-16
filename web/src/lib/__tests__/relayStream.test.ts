@@ -166,7 +166,7 @@ describe('shards: multi-chunk buildRelaySyncFilters for >50 authors', () => {
 
     // Bot filter + mod-pack filter + 3 human chunks (1 + 120 = 121 authors -> 50, 50, 21)
     expect(filters).toHaveLength(5);
-    expect(filters[0]).toMatchObject({ kinds: [0, 1], '#t': ['tweeter-bot'] });
+    expect(filters[0]).toMatchObject({ kinds: [0, 1], '#t': ['zirp-bot'] });
     expect(filters[1]).toMatchObject({ kinds: [1985], authors: [modPubkey] });
 
     const humanFilters = filters.slice(2);

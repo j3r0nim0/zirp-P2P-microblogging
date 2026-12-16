@@ -1,8 +1,8 @@
-# Project Tweeter — Scalability Architecture & Influencer Relay Guide
+# ZIRP P2P — Scalability Architecture & Influencer Relay Guide
 
 ## 1. Current Scaling Architecture (Implemented Today)
 
-Project Tweeter currently combines a bounded browser WebRTC mesh with optional Nostr WebSocket relay mirroring:
+ZIRP P2P currently combines a bounded browser WebRTC mesh with optional Nostr WebSocket relay mirroring:
 
 * **Configurable Deterministic Author Shards (`web/src/lib/shards.ts`):** Every author `pubkey` hashes into `16`, `64`, `128`, or `256` deterministic topic shards (`DEFAULT_SHARD_COUNT = 16`, configurable under **Safety → Advanced / Network**), splitting traffic across rooms instead of crowding every user into a single global lobby.
 * **Trystero `0.27.0` `scale()` Overlay + Tab Connection Caps (`web/src/lib/mesh.ts`, `web/src/lib/overlay.ts`):**
@@ -24,15 +24,15 @@ Why pure WebRTC hits a ceiling at that scale:
 1. **Signaling & churn bottleneck:** At 500K total users (for example, ~50K online at once) spread across 16 shards, ~3,000+ tabs hit the same signaling topic simultaneously. Free public Nostr relays rate-limit rapid signaling bursts (just as `nos.lol` rate-limits rapid publishes).
 2. **`scale()` room limits:** Trystero's `scale()` overlay maintains routing tables and peer descriptors across the room—it is designed for tens to a few hundred simultaneous participants per room, not 100K concurrent tabs churning in and out.
 
-### Can the Tweeter + Nostr architecture reach 500K users and 100K-follower influencers?
+### Can the ZIRP P2P + Nostr architecture reach 500K users and 100K-follower influencers?
 
-**Yes — with Hybrid Nostr WebSocket Relays + NIP-65 Outbox routing**, at a fraction of traditional social-media infrastructure costs because Tweeter posts are strictly plain text (`<= 500` characters, `< 1 KB` JSON events, zero media files).
+**Yes — with Hybrid Nostr WebSocket Relays + NIP-65 Outbox routing**, at a fraction of traditional social-media infrastructure costs because ZIRP P2P posts are strictly plain text (`<= 500` characters, `< 1 KB` JSON events, zero media files).
 
 ---
 
 ## 3. Two-Tier Target Architecture (500K Users / 100K Followers)
 
-Because every Tweeter post, profile, follow, repost, report, and mod label is a standard signed **Nostr NIP-01** event, high-follower accounts do not need 100K browsers to negotiate WebRTC handshakes with each other:
+Because every ZIRP P2P post, profile, follow, repost, report, and mod label is a standard signed **Nostr NIP-01** event, high-follower accounts do not need 100K browsers to negotiate WebRTC handshakes with each other:
 
 1. **Broadcast Tier (Nostr WebSocket Relays + NIP-65 Outbox):**
    * A single open-source **`strfry`** Nostr relay running on a \$20–\$40/month VPS can handle **50K–100K concurrent WebSocket connections** for tiny plain-text JSON events.
@@ -57,12 +57,12 @@ All four scaling upgrades for moving from thousands to 500K+ users and 100K-foll
 
 ## 5. How an Influencer or Community Sets Up a Relay Today
 
-Because Project Tweeter runs with zero central servers, high-volume creators or communities can host their own relay in ~10 minutes:
+Because ZIRP P2P runs with zero central servers, high-volume creators or communities can host their own relay in ~10 minutes:
 
 1. **Deploy a standard Nostr relay on a VPS** (e.g., \$5–\$40/month on DigitalOcean, AWS, GCP, Oracle, or Hetzner):
    * Run **`strfry`** (C++, ultra-high concurrency) or **`nostr-rs-relay`** (Rust) via Docker.
    * Put **Caddy** or **Nginx** in front with automatic Let's Encrypt TLS so the endpoint is served over **`wss://relay.yourdomain.com`** (HTTPS/WSS is required by browsers).
-2. **Configure Project Tweeter (Creator / Influencer):**
+2. **Configure ZIRP P2P (Creator / Influencer):**
    * Open **Safety → Advanced / Network (Signaling & STUN / TURN)**.
    * Enable **Hybrid Nostr relay sync** (and optionally **Relay-First / WebRTC-Assist mode**).
    * Enter `wss://relay.yourdomain.com` in the **NIP-65 Outbox Relay List (`kind: 10002`)** editor and click **Sign & Publish NIP-65 Relay List**.

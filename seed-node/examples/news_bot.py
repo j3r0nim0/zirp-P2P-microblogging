@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Zero-dependency RSS Headline News Bot for Project Tweeter Seed Node.
+"""Zero-dependency RSS Headline News Bot for ZIRP Seed Node.
 
 Fetches the top 10 headlines from public RSS feeds, strips links/domains to
-comply with Project Tweeter's strict plain-text sanitizer, and publishes one
+comply with ZIRP P2P's strict plain-text sanitizer, and publishes one
 headline every 10 minutes via the local Seed Node API (127.0.0.1:8787).
 
 Usage:
@@ -66,7 +66,7 @@ def fetch_top_headlines(limit: int = 10) -> list[tuple[str, str, str]]:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "ProjectTweeterNewsBot/0.1 (+plain-text-rss)"},
+                headers={"User-Agent": "ZirpNewsBot/0.1 (+plain-text-rss)"},
             )
             with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
                 xml_bytes = resp.read(MAX_XML_BYTES + 1)
@@ -119,7 +119,7 @@ def publish_to_seed(host: str, token: str, content: str) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="RSS Headline News Bot for Project Tweeter.")
+    parser = argparse.ArgumentParser(description="RSS Headline News Bot for ZIRP P2P.")
     parser.add_argument("--interval", type=int, default=600, help="Seconds between posts (default: 600).")
     parser.add_argument("--once", action="store_true", help="Publish one headline and exit.")
     parser.add_argument("--host", default=os.environ.get("SEED_HOST", DEFAULT_HOST), help="Localhost seed host:port.")

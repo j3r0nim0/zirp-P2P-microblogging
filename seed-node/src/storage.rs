@@ -378,7 +378,7 @@ mod tests {
     fn temp_db_path() -> PathBuf {
         let mut nonce = [0u8; 8];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
-        std::env::temp_dir().join(format!("tweeter-seed-dbtest-{}.db", hex::encode(nonce)))
+        std::env::temp_dir().join(format!("zirp-seed-dbtest-{}.db", hex::encode(nonce)))
     }
 
     fn cleanup_db_files(path: &Path) {

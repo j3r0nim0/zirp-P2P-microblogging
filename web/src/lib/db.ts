@@ -57,7 +57,7 @@ export interface ModPackSubscription {
   subscribed_at: number;
 }
 
-export class TweeterDB extends Dexie {
+export class ZirpDB extends Dexie {
   events!: EntityTable<StoredEvent, 'id'>;
   profiles!: EntityTable<ProfileMetadata, 'pubkey'>;
   follows!: EntityTable<FollowEdge, 'id'>;
@@ -70,7 +70,7 @@ export class TweeterDB extends Dexie {
   settings!: EntityTable<AppSettings, 'id'>;
 
   constructor() {
-    super('project-tweeter-db-v2');
+    super('zirp-p2p-db-v2');
     this.version(1).stores({
       events: 'id, pubkey, kind, created_at, received_at, [pubkey+created_at], is_bot, reply_to, repost_of',
       profiles: 'pubkey, bot, operator, updated_at',
@@ -112,7 +112,7 @@ export class TweeterDB extends Dexie {
   }
 }
 
-export const db = new TweeterDB();
+export const db = new ZirpDB();
 
 export async function getSettings(): Promise<AppSettings> {
   const existing = await db.settings.get(DEFAULT_SETTINGS.id);

@@ -1,5 +1,5 @@
 /**
- * Zero-dependency Bun / Node 22+ TypeScript starter bot for the Project Tweeter Seed Node.
+ * Zero-dependency Bun / Node 22+ TypeScript starter bot for the ZIRP Seed Node.
  *
  * Usage:
  *   export SEED_URL="http://127.0.0.1:8787"

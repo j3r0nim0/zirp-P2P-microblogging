@@ -1324,29 +1324,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tweeter-seed-node"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bech32",
- "futures-util",
- "hex",
- "k256",
- "rand 0.8.8",
- "regex",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tracing",
- "tracing-subscriber",
- "unicode-normalization",
-]
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1593,6 +1570,29 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zirp-seed-node"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bech32",
+ "futures-util",
+ "hex",
+ "k256",
+ "rand 0.8.8",
+ "regex",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "zmij"

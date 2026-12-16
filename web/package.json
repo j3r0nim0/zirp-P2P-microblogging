@@ -1,11 +1,11 @@
 {
-  "name": "project-tweeter-web",
+  "name": "zirp-p2p-web",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build:singlefile": "vite build --config vite.singlefile.config.ts && cp dist-single/index.html public/tweeter.html",
+    "build:singlefile": "vite build --config vite.singlefile.config.ts && cp dist-single/index.html public/zirp.html",
     "build": "tsc -b && npm run build:singlefile && vite build",
     "preview": "vite preview",
     "test": "vitest run",

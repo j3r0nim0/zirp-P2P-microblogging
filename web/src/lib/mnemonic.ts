@@ -4,7 +4,7 @@ import { generateMnemonic, mnemonicToSeedSync, validateMnemonic } from '@scure/b
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { getPublicKey } from 'nostr-tools';
 
-const DOMAIN_SEPARATOR = new TextEncoder().encode('project-tweeter:nostr-secp256k1-v1:');
+const DOMAIN_SEPARATOR = new TextEncoder().encode('zirp-p2p:nostr-secp256k1-v1:');
 
 /**
  * Normalizes whitespace and casing of a BIP-39 mnemonic phrase.

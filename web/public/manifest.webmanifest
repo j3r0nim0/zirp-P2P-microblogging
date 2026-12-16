@@ -1,6 +1,6 @@
 {
-  "name": "Tweeter P2P — Serverless Text Mesh",
-  "short_name": "Tweeter P2P",
+  "name": "ZIRP P2P — Serverless Text Mesh",
+  "short_name": "ZIRP P2P",
   "description": "Serverless, browser-first, strictly text-only microblogging over WebRTC and Nostr.",
   "start_url": "/",
   "scope": "/",
