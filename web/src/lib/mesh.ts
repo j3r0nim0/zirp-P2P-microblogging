@@ -661,6 +661,7 @@ class MeshController {
 
     return buildRelaySyncFilters({
       since,
+      botProfileSince: since,
       modPackPubkeys: packs.map((p) => p.pubkey),
       hybridEnabled: this.hybridRelaySync,
       myPubkey: this.myPubkey,

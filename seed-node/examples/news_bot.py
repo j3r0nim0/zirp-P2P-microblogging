@@ -138,34 +138,37 @@ def main() -> None:
 
     while True:
         headlines = fetch_top_headlines(limit=10)
-        picked = None
-        for source, title, summary in headlines:
-            if title not in seen_titles:
-                picked = (source, title, summary)
-                break
-
-        # Reset cycle if all top 10 were already posted
-        if picked is None and headlines:
+        unseen = [(s, t, d) for (s, t, d) in headlines if t not in seen_titles]
+        if not unseen and headlines:
             seen_titles.clear()
-            picked = headlines[0]
+            unseen = list(headlines)
 
-        if picked is not None:
-            source, title, summary = picked
-            post_text = format_post(source, title, summary)
-            try:
-                res = publish_to_seed(args.host, token, post_text)
-                ev = res["event"]
-                seen_titles.add(title)
-                print(
-                    f"[news_bot] Published {ev['id'][:12]}… ({len(post_text)} chars): {post_text}",
-                    flush=True,
-                )
-            except urllib.error.HTTPError as err:
-                body = err.read().decode("utf-8", errors="replace")
-                sys.stderr.write(f"[news_bot] HTTP {err.code}: {body}\n")
-                seen_titles.add(title)  # skip rejected headline next cycle
-            except Exception as err:
-                sys.stderr.write(f"[news_bot] Publish failed: {err}\n")
+        if unseen:
+            published = False
+            for source, title, summary in unseen:
+                post_text = format_post(source, title, summary)
+                try:
+                    res = publish_to_seed(args.host, token, post_text)
+                    ev = res["event"]
+                    seen_titles.add(title)
+                    published = True
+                    print(
+                        f"[news_bot] Published {ev['id'][:12]}… ({len(post_text)} chars): {post_text}",
+                        flush=True,
+                    )
+                    break
+                except urllib.error.HTTPError as err:
+                    body = err.read().decode("utf-8", errors="replace")
+                    sys.stderr.write(f"[news_bot] HTTP {err.code}: {body}\n")
+                    if 400 <= err.code < 500 and err.code != 429:
+                        seen_titles.add(title)  # skip sanitized/rejected headline and try next
+                        continue
+                    break
+                except Exception as err:
+                    sys.stderr.write(f"[news_bot] Publish failed: {err}\n")
+                    break
+            if not published:
+                sys.stderr.write("[news_bot] No headline accepted this cycle.\n")
         else:
             sys.stderr.write("[news_bot] No headlines fetched this cycle.\n")
 
