@@ -39,6 +39,11 @@ DOMAIN_RE = re.compile(
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 TAG_RE = re.compile(r"<[^>]+>")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_err(text: str) -> str:
+    return CTRL_LOG_RE.sub(" ", text or "").strip()[:300]
 
 
 def clean_plain_text(text: str) -> str:
@@ -158,7 +163,7 @@ def main() -> None:
                     )
                     break
                 except urllib.error.HTTPError as err:
-                    body = err.read().decode("utf-8", errors="replace")
+                    body = sanitize_err(err.read().decode("utf-8", errors="replace"))
                     sys.stderr.write(f"[news_bot] HTTP {err.code}: {body}\n")
                     if 400 <= err.code < 500 and err.code != 429:
                         seen_titles.add(title)  # skip sanitized/rejected headline and try next

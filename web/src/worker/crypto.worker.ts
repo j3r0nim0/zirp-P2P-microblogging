@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 import { finalizeEvent, getPublicKey, verifyEvent } from 'nostr-tools';
 import * as nip44 from 'nostr-tools/nip44';
-import { db, getSettings, putEventWithReplaceableRules } from '../lib/db';
+import { db, getSettings, putEventWithReplaceableRules, type FollowEdge } from '../lib/db';
 import {
   assessPubkey,
   detectBehavioralAutomation,
@@ -17,6 +17,7 @@ import {
   sanitizePostText,
   validateEventEnvelope,
 } from '../lib/sanitizer';
+import { WELCOME_BOT_PUBKEY } from '../lib/welcomeBot';
 import type { NostrEvent, ProfileMetadata, StoredEvent, WorkerRequest, WorkerResponse } from '../types/nostr';
 
 const MAX_HUMAN_POSTS_PER_HOUR = 5;
@@ -219,15 +220,24 @@ async function indexSideEffects(ev: NostrEvent, myPubkey?: string): Promise<void
 
     const hop: 1 | 2 = isSelf ? 1 : 2;
     const pTags = ev.tags
-      .filter((t) => t[0] === 'p' && typeof t[1] === 'string' && /^[0-9a-f]{64}$/.test(t[1]))
+      .filter(
+        (t) =>
+          t[0] === 'p' &&
+          typeof t[1] === 'string' &&
+          /^[0-9a-f]{64}$/.test(t[1]) &&
+          t[1] !== WELCOME_BOT_PUBKEY
+      )
       .slice(0, MAX_TAGS_FOLLOW_LIST);
 
     await db.transaction('rw', db.follows, async () => {
       const prevEdges = await db.follows.where('follower').equals(ev.pubkey).toArray();
+      const preservedGuide = isSelf
+        ? await db.follows.get(`${ev.pubkey}:${WELCOME_BOT_PUBKEY}`)
+        : undefined;
       await db.follows.where('follower').equals(ev.pubkey).delete();
 
       const nextTargets = new Set<string>();
-      const edges = pTags.map((t) => {
+      const edges: FollowEdge[] = pTags.map((t) => {
         nextTargets.add(t[1]);
         return {
           id: `${ev.pubkey}:${t[1]}`,
@@ -239,6 +249,10 @@ async function indexSideEffects(ev: NostrEvent, myPubkey?: string): Promise<void
         };
       });
 
+      if (preservedGuide) {
+        edges.push(preservedGuide);
+      }
+
       if (edges.length > 0) {
         await db.follows.bulkPut(edges);
       }
@@ -246,7 +260,7 @@ async function indexSideEffects(ev: NostrEvent, myPubkey?: string): Promise<void
       // Prune orphaned hop=2 edges when myPubkey unfollows someone
       if (isSelf) {
         for (const old of prevEdges) {
-          if (!nextTargets.has(old.target)) {
+          if (old.target !== WELCOME_BOT_PUBKEY && !nextTargets.has(old.target)) {
             await db.follows.where('follower').equals(old.target).delete();
           }
         }
@@ -264,6 +278,21 @@ async function indexSideEffects(ev: NostrEvent, myPubkey?: string): Promise<void
     const pTag = ev.tags.find((t) => t[0] === 'p' && /^[0-9a-f]{64}$/.test(t[1] ?? ''));
     const eTag = ev.tags.find((t) => t[0] === 'e' && /^[0-9a-f]{64}$/.test(t[1] ?? ''));
     if (pTag) {
+      const targetEvId = eTag?.[1] ?? '';
+      const existingDupes = await db.reports
+        .where('targetPubkey')
+        .equals(pTag[1])
+        .filter((r) => r.reporter === ev.pubkey && (r.targetEventId ?? '') === targetEvId)
+        .toArray();
+      const newerExists = existingDupes.some(
+        (r) => r.created_at > ev.created_at || (r.created_at === ev.created_at && r.id <= ev.id)
+      );
+      if (newerExists) {
+        return;
+      }
+      if (existingDupes.length > 0) {
+        await db.reports.bulkDelete(existingDupes.map((r) => r.id));
+      }
       await db.reports.put({
         id: ev.id,
         reporter: ev.pubkey,
@@ -477,6 +506,16 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
 
 self.onmessage = async (msg: MessageEvent<WorkerRequest>) => {
   const req = msg.data;
+
+  if (req.type === 'RESET_WORKER_SESSION') {
+    seenIds.clear();
+    const res: WorkerResponse = {
+      type: 'RESET_RESULT',
+      requestId: req.requestId,
+    };
+    self.postMessage(res);
+    return;
+  }
 
   if (req.type === 'INGEST_EVENTS') {
     const { accepted, rejectedCount, peerPenalty } = await handleIngest(
