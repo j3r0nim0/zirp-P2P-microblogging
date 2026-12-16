@@ -82,8 +82,8 @@ server.registerTool(
       return jsonResult({
         npub: info.npub,
         pubkey_hex: info.pubkey_hex,
+        nostr_uri: `nostr:${info.npub}`,
         invite_url: info.invite_url,
-        pages_invite_url: `https://zirp-p2p.pages.dev/?follow=${info.npub}`,
         broadcasted_profile_event_id: profileEvent?.id ?? null,
       });
     } catch (err) {

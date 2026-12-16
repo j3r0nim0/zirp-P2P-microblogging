@@ -893,12 +893,12 @@ async fn info_endpoint(
         .ok()
         .and_then(Result::ok)
         .unwrap_or(0);
-    let base_url = std::env::var("SEED_PUBLIC_APP_URL")
+    let invite_url = std::env::var("SEED_PUBLIC_APP_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://zirp.kabam.io".to_string());
-    let invite_url = format!("{base_url}/?follow={}", state.npub);
+        .map(|base_url| format!("{base_url}/?follow={}", state.npub))
+        .unwrap_or_else(|| format!("nostr:{}", state.npub));
     Ok(Json(InfoResponse {
         pubkey_hex: state.pubkey_hex.clone(),
         npub: state.npub.clone(),
