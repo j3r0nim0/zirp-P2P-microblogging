@@ -559,7 +559,9 @@ export default function App() {
         <div className="mx-auto flex max-w-2xl items-center justify-between gap-2 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
             <Radio className="h-5 w-5 shrink-0 text-sky-400" />
-            <h1 className="whitespace-nowrap font-semibold tracking-tight">ZIRP P2P</h1>
+            <h1 className="truncate text-sm font-semibold tracking-tight sm:text-base">
+              ZIRP P2P Microblogging Network
+            </h1>
             <span
               title={
                 meshStatus.isLeader
