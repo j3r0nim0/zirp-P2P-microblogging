@@ -21,7 +21,10 @@ use std::{
     io::Write,
     net::SocketAddr,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
@@ -33,7 +36,7 @@ use unicode_normalization::UnicodeNormalization;
 
 mod p2p;
 mod storage;
-use storage::SeedStorage;
+use storage::{SeedStorage, DEFAULT_MAX_DB_BYTES};
 
 pub(crate) const MAX_RAW_INPUT_BYTES: usize = 4096;
 const MAX_POST_CHARS: usize = 500;
@@ -98,6 +101,15 @@ struct InfoResponse {
     cached_events: usize,
     follows_count: usize,
     invite_url: String,
+    db_used_bytes: u64,
+    max_db_bytes: u64,
+    connected_peer_seeds: usize,
+    connected_relays: usize,
+    active_ws_subscribers: usize,
+    peer_events_accepted: u64,
+    peer_events_rejected_invalid: u64,
+    peer_events_dropped_rate_or_pow: u64,
+    api_rate_limit_drops: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -118,6 +130,31 @@ struct BotPostResponse {
     cached_events: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct SeedMetrics {
+    pub(crate) connected_peer_seeds: AtomicUsize,
+    pub(crate) connected_relays: AtomicUsize,
+    pub(crate) peer_events_accepted: AtomicU64,
+    pub(crate) peer_events_rejected_invalid: AtomicU64,
+    pub(crate) peer_events_dropped_rate_or_pow: AtomicU64,
+    pub(crate) api_rate_limit_drops: AtomicU64,
+}
+
+pub(crate) struct GaugeGuard<'a>(&'a AtomicUsize);
+
+impl<'a> GaugeGuard<'a> {
+    pub(crate) fn new(gauge: &'a AtomicUsize) -> Self {
+        gauge.fetch_add(1, Ordering::Relaxed);
+        Self(gauge)
+    }
+}
+
+impl Drop for GaugeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct SeedState {
     pub(crate) signing_key: SigningKey,
     pub(crate) pubkey_hex: String,
@@ -126,6 +163,8 @@ pub(crate) struct SeedState {
     pub(crate) ws_read_token: Option<String>,
     pub(crate) public_ws_host: Option<String>,
     pub(crate) min_peer_pow_bits: u8,
+    pub(crate) max_db_bytes: u64,
+    pub(crate) metrics: SeedMetrics,
     pub(crate) cache: RwLock<VecDeque<NostrEvent>>,
     pub(crate) cache_ids: RwLock<HashSet<String>>,
     pub(crate) follows: RwLock<Vec<(String, Option<String>)>>,
@@ -643,8 +682,12 @@ fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str
 async fn relay_publisher_loop(
     relay_url: String,
     profile_event: NostrEvent,
-    mut rx: broadcast::Receiver<NostrEvent>,
+    state: Arc<SeedState>,
+    seen_ids: Arc<Mutex<p2p::SeenIds>>,
+    pubkey_limiter: Arc<Mutex<p2p::PubkeyRateLimiter>>,
+    sync_follows: bool,
 ) {
+    let mut rx = state.relay_tx.subscribe();
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(16_384))
         .max_frame_size(Some(16_384));
@@ -654,11 +697,37 @@ async fn relay_publisher_loop(
         {
             Ok((ws, _)) => {
                 info!("Connected to Nostr relay {relay_url}");
+                let _guard = GaugeGuard::new(&state.metrics.connected_relays);
                 let (mut write, mut read) = ws.split();
                 if let Ok(msg) = serde_json::to_string(&serde_json::json!(["EVENT", profile_event])) {
                     if write.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         continue;
+                    }
+                }
+                if sync_follows {
+                    let follow_authors: Vec<String> = {
+                        let guard = state.follows.read().await;
+                        guard.iter().take(50).map(|(pk, _)| pk.clone()).collect()
+                    };
+                    if !follow_authors.is_empty() {
+                        let since = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs()
+                            .saturating_sub(7 * 86_400);
+                        if let Ok(req_msg) = serde_json::to_string(&serde_json::json!([
+                            "REQ",
+                            "seed-follows",
+                            {
+                                "kinds": [0, 1, 3, 6, 1984, 1985, 10002],
+                                "authors": follow_authors,
+                                "since": since,
+                                "limit": 100
+                            }
+                        ])) {
+                            let _ = write.send(TungsteniteMessage::Text(req_msg.into())).await;
+                        }
                     }
                 }
                 loop {
@@ -679,6 +748,24 @@ async fn relay_publisher_loop(
                         frame = read.next() => {
                             match frame {
                                 Some(Ok(TungsteniteMessage::Text(txt))) => {
+                                    if sync_follows && txt.trim_start().starts_with("[\"EVENT\"") {
+                                        if let Some(ev) = p2p::parse_peer_event(&txt) {
+                                            let is_followed = {
+                                                let guard = state.follows.read().await;
+                                                guard.iter().any(|(pk, _)| pk == &ev.pubkey)
+                                            };
+                                            if is_followed {
+                                                let _ = p2p::handle_peer_text_with_limiter(
+                                                    &txt,
+                                                    &seen_ids,
+                                                    &pubkey_limiter,
+                                                    &state,
+                                                )
+                                                .await;
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     let safe: String = txt
                                         .chars()
                                         .filter(|c| !c.is_control())
@@ -715,6 +802,22 @@ async fn dashboard(
 ) -> Result<Html<String>, (StatusCode, &'static str)> {
     require_auth(&headers, &state.api_token, state.listen_port)?;
     let count = state.cache.read().await.len();
+    let follows_count = state.follows.read().await.len();
+    let storage_for_size = Arc::clone(&state.storage);
+    let db_used_bytes = tokio::task::spawn_blocking(move || storage_for_size.used_size_bytes())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
+    let active_ws = MAX_CONCURRENT_WS.saturating_sub(state.ws_semaphore.available_permits());
+    let connected_peers = state.metrics.connected_peer_seeds.load(Ordering::Relaxed);
+    let connected_relays = state.metrics.connected_relays.load(Ordering::Relaxed);
+    let accepted = state.metrics.peer_events_accepted.load(Ordering::Relaxed);
+    let rejected = state.metrics.peer_events_rejected_invalid.load(Ordering::Relaxed);
+    let dropped_rate = state.metrics.peer_events_dropped_rate_or_pow.load(Ordering::Relaxed);
+    let api_drops = state.metrics.api_rate_limit_drops.load(Ordering::Relaxed);
+    let used_mb = db_used_bytes as f64 / (1024.0 * 1024.0);
+    let cap_mb = state.max_db_bytes as f64 / (1024.0 * 1024.0);
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -723,9 +826,13 @@ async fn dashboard(
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
   <title>Tweeter Hybrid Seed Node</title>
   <style>
-    body {{ font-family: system-ui, sans-serif; background: #09090b; color: #f4f4f5; padding: 2rem; max-width: 640px; margin: 0 auto; }}
+    body {{ font-family: system-ui, sans-serif; background: #09090b; color: #f4f4f5; padding: 2rem; max-width: 720px; margin: 0 auto; }}
     code {{ background: #18181b; padding: 0.2rem 0.4rem; border-radius: 4px; font-size: 0.85rem; word-break: break-all; }}
-    .card {{ border: 1px solid #27272a; border-radius: 12px; padding: 1.25rem; background: #111113; }}
+    .card {{ border: 1px solid #27272a; border-radius: 12px; padding: 1.25rem; background: #111113; margin-bottom: 1rem; }}
+    .grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; margin-top: 0.75rem; }}
+    .metric {{ border: 1px solid #27272a; border-radius: 8px; padding: 0.65rem 0.8rem; background: #09090b; }}
+    .label {{ display: block; font-size: 0.75rem; color: #a1a1aa; }}
+    .value {{ font-size: 1rem; font-weight: 600; color: #f4f4f5; }}
   </style>
 </head>
 <body>
@@ -734,12 +841,33 @@ async fn dashboard(
     <p><strong>Status:</strong> Running (localhost-only API)</p>
     <p><strong>Bot npub:</strong> <code>{}</code></p>
     <p><strong>Bot Pubkey:</strong> <code>{}</code></p>
-    <p><strong>Cached Events:</strong> {} / {}</p>
-    <p><strong>Endpoints:</strong> <code>GET /health</code>, <code>GET /events</code>, <code>POST /post</code> (Bearer auth), <code>GET /ws</code> (Bearer auth)</p>
+    <div class="grid">
+      <div class="metric"><span class="label">Cached Events</span><span class="value">{} / {}</span></div>
+      <div class="metric"><span class="label">SQLite Disk Usage</span><span class="value">{:.2} MB / {:.0} MB</span></div>
+      <div class="metric"><span class="label">Connected Relays / Peers</span><span class="value">{} relays · {} peers</span></div>
+      <div class="metric"><span class="label">Active /ws Subscribers</span><span class="value">{} / {}</span></div>
+      <div class="metric"><span class="label">Followed Pubkeys</span><span class="value">{}</span></div>
+      <div class="metric"><span class="label">Peer Events (Accepted / Invalid / Rate)</span><span class="value">{} / {} / {} (API 429: {})</span></div>
+    </div>
+    <p><strong>Endpoints:</strong> <code>GET /health</code>, <code>GET /info</code>, <code>GET /events</code>, <code>POST /post</code> (Bearer auth), <code>GET /ws</code> (Bearer auth)</p>
   </div>
 </body>
 </html>"#,
-        state.npub, state.pubkey_hex, count, MAX_CACHED_EVENTS
+        state.npub,
+        state.pubkey_hex,
+        count,
+        MAX_CACHED_EVENTS,
+        used_mb,
+        cap_mb,
+        connected_relays,
+        connected_peers,
+        active_ws,
+        MAX_CONCURRENT_WS,
+        follows_count,
+        accepted,
+        rejected,
+        dropped_rate,
+        api_drops
     );
     Ok(Html(html))
 }
@@ -759,6 +887,12 @@ async fn info_endpoint(
     require_auth(&headers, &state.api_token, state.listen_port)?;
     let cached_events = state.cache.read().await.len();
     let follows_count = state.follows.read().await.len();
+    let storage_for_size = Arc::clone(&state.storage);
+    let db_used_bytes = tokio::task::spawn_blocking(move || storage_for_size.used_size_bytes())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
     let invite_url = format!("https://tweeter.kabam.io/?follow={}", state.npub);
     Ok(Json(InfoResponse {
         pubkey_hex: state.pubkey_hex.clone(),
@@ -766,6 +900,22 @@ async fn info_endpoint(
         cached_events,
         follows_count,
         invite_url,
+        db_used_bytes,
+        max_db_bytes: state.max_db_bytes,
+        connected_peer_seeds: state.metrics.connected_peer_seeds.load(Ordering::Relaxed),
+        connected_relays: state.metrics.connected_relays.load(Ordering::Relaxed),
+        active_ws_subscribers: MAX_CONCURRENT_WS
+            .saturating_sub(state.ws_semaphore.available_permits()),
+        peer_events_accepted: state.metrics.peer_events_accepted.load(Ordering::Relaxed),
+        peer_events_rejected_invalid: state
+            .metrics
+            .peer_events_rejected_invalid
+            .load(Ordering::Relaxed),
+        peer_events_dropped_rate_or_pow: state
+            .metrics
+            .peer_events_dropped_rate_or_pow
+            .load(Ordering::Relaxed),
+        api_rate_limit_drops: state.metrics.api_rate_limit_drops.load(Ordering::Relaxed),
     }))
 }
 
@@ -806,6 +956,10 @@ async fn check_post_rate_limit(state: &SeedState) -> Result<(), (StatusCode, &'s
         }
     }
     if times.len() >= MAX_POSTS_PER_MIN {
+        state
+            .metrics
+            .api_rate_limit_drops
+            .fetch_add(1, Ordering::Relaxed);
         return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded (max 30 posts/min)"));
     }
     times.push_back(now);
@@ -820,8 +974,9 @@ pub(crate) async fn cache_and_broadcast_inner(
     let storage = Arc::clone(&state.storage);
     let ev_for_db = event.clone();
     let self_pk = state.pubkey_hex.clone();
+    let max_db_bytes = state.max_db_bytes;
     let inserted = match tokio::task::spawn_blocking(move || {
-        storage.save_event_with_rules(&ev_for_db, MAX_CACHED_EVENTS, &self_pk)
+        storage.save_event_with_caps(&ev_for_db, MAX_CACHED_EVENTS, max_db_bytes, &self_pk)
     })
     .await
     {
@@ -1108,6 +1263,11 @@ async fn main() {
         .and_then(|s| s.trim().parse::<u8>().ok())
         .map(|b| b.min(64))
         .unwrap_or(0);
+    let max_db_bytes = std::env::var("SEED_MAX_DB_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|b| *b >= 64 * 1024)
+        .unwrap_or(DEFAULT_MAX_DB_BYTES);
 
     let listen_addr =
         std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
@@ -1145,6 +1305,8 @@ async fn main() {
         ws_read_token,
         public_ws_host,
         min_peer_pow_bits,
+        max_db_bytes,
+        metrics: SeedMetrics::default(),
         cache: RwLock::new(initial_cache),
         cache_ids: RwLock::new(initial_cache_ids),
         follows: RwLock::new(persisted_follows),
@@ -1160,8 +1322,9 @@ async fn main() {
         let storage_for_prof = Arc::clone(&state.storage);
         let prof_for_db = profile_ev.clone();
         let self_pk = state.pubkey_hex.clone();
+        let max_bytes = state.max_db_bytes;
         if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
-            storage_for_prof.save_event_with_rules(&prof_for_db, MAX_CACHED_EVENTS, &self_pk)
+            storage_for_prof.save_event_with_caps(&prof_for_db, MAX_CACHED_EVENTS, max_bytes, &self_pk)
         })
         .await
         {
@@ -1182,14 +1345,25 @@ async fn main() {
             cache_ids.insert(profile_ev.id.clone());
             cache.push_back(profile_ev.clone());
         }
+        let sync_follows = std::env::var("SEED_RELAY_SYNC_FOLLOWS")
+            .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let relay_seen = Arc::new(Mutex::new(p2p::SeenIds::new(10_000)));
+        let relay_limiter = Arc::new(Mutex::new(p2p::PubkeyRateLimiter::new(2_048, 30)));
         let relays_raw = std::env::var("SEED_RELAYS").unwrap_or_default();
         for relay in relays_raw
             .split(',')
             .map(str::trim)
             .filter(|r| p2p::is_valid_peer_url(r))
         {
-            let rx = state.relay_tx.subscribe();
-            tokio::spawn(relay_publisher_loop(relay.to_string(), profile_ev.clone(), rx));
+            tokio::spawn(relay_publisher_loop(
+                relay.to_string(),
+                profile_ev.clone(),
+                Arc::clone(&state),
+                Arc::clone(&relay_seen),
+                Arc::clone(&relay_limiter),
+                sync_follows,
+            ));
         }
     }
 
@@ -1259,6 +1433,8 @@ mod tests {
             ws_read_token: None,
             public_ws_host: None,
             min_peer_pow_bits: 0,
+            max_db_bytes: DEFAULT_MAX_DB_BYTES,
+            metrics: SeedMetrics::default(),
             cache: RwLock::new(VecDeque::new()),
             cache_ids: RwLock::new(HashSet::new()),
             follows: RwLock::new(Vec::new()),

@@ -4,13 +4,13 @@
 
 Project Tweeter currently combines a bounded browser WebRTC mesh with optional Nostr WebSocket relay mirroring:
 
-* **16 Deterministic Author Shards (`web/src/lib/shards.ts`):** Every author `pubkey` hashes into one of 16 topic shards (`tweeter-shard-0` through `tweeter-shard-15`, `DEFAULT_SHARD_COUNT = 16`), splitting traffic across rooms instead of crowding every user into a single global lobby.
+* **Configurable Deterministic Author Shards (`web/src/lib/shards.ts`):** Every author `pubkey` hashes into `16`, `64`, `128`, or `256` deterministic topic shards (`DEFAULT_SHARD_COUNT = 16`, configurable under **Safety → Advanced / Network**), splitting traffic across rooms instead of crowding every user into a single global lobby.
 * **Trystero `0.27.0` `scale()` Overlay + Tab Connection Caps (`web/src/lib/mesh.ts`, `web/src/lib/overlay.ts`):**
   * `scale({ maxDirectPeers: 8 })` bounds direct WebRTC peer connections inside each shard at the transport layer and routes across hops as rooms grow.
-  * `MAX_ACTIVE_SHARDS = 8` limits how many shards any single browser tab joins (prioritizing your own shard first, then shards with the most followed accounts).
+  * `MAX_ACTIVE_SHARDS = 8` limits how many shards any single browser tab joins (prioritizing your own shard first, then shards with the most followed accounts), or `1` shard in **Relay-First / WebRTC-Assist** mode.
   * `MAX_TOTAL_PEERS = 24` and `GOSSIP_FANOUT = 6` cap total active sync neighbors and per-batch forwarding fanout.
   * Negentropy (`NIP-77`) range reconciliation + `event.id` deduplication prevent gossip loops.
-* **Optional Hybrid Nostr Relay Sync (`enableHybridRelaySync`):** Off by default. When enabled under **Safety → Advanced / Network**, the browser also mirrors signed public events (`kind: 0`, `1`, `3`, `6`) to active `wss://` Nostr relays and polls up to 50 followed human authors alongside `#t: ['tweeter-bot']` feeds and subscribed NIP-32 mod packs (`kind: 1985`). Private mute lists (`kind: 10000`) are never sent to relays.
+* **Streaming Hybrid Nostr Relay Sync & NIP-65 Outbox Routing (`web/src/lib/relayStream.ts`):** Off by default. When enabled under **Safety → Advanced / Network**, the browser opens persistent streaming WebSocket `REQ` subscriptions (`RelayStreamManager`) with exponential backoff, chunks `authors` filters cleanly past 50 follows (`chunkAuthors`), discovers followed creators' dedicated `kind: 10002` NIP-65 write relays (scoped strictly to the advertising author(s)), and lets creators sign and publish their own `kind: 10002` relay list directly in the UI. Private mute lists (`kind: 10000`) are never sent to relays.
 
 ---
 
@@ -42,16 +42,16 @@ Because every Tweeter post, profile, follow, repost, report, and mod label is a 
 
 ---
 
-## 4. Engineering Roadmap: From Thousands to 500K Users
+## 4. Scaling Architecture Implemented Today
 
-Right now, Hybrid Nostr Relay Sync polls relays roughly every 60–85 seconds and queries up to 50 follows per filter. Graduating to 500K users and 100K-follower influencers requires four targeted upgrades (with zero database or post-format rewrite):
+All four scaling upgrades for moving from thousands to 500K+ users and 100K-follower influencers are wired into the browser client:
 
-1. **Persistent Streaming WebSockets:** Keep open `REQ` subscriptions on active relays for live push delivery instead of opening/closing connections every ~60–85 seconds, and chunk `authors` filters cleanly past 50 follows.
-2. **NIP-65 Outbox Routing (`kind: 10002`):** Let users and influencers sign a relay list event (`kind: 10002`) declaring their write relays so followers' clients discover and subscribe to them automatically.
-3. **Relay-First / WebRTC-Assist Mode:** Route high-fanout creator timelines primarily over relays while keeping WebRTC for small-group and local-mesh propagation, preventing signaling storms.
-4. **Shard Expansion:** Raise `DEFAULT_SHARD_COUNT` (`16` → `64–256`) and adjust `MAX_ACTIVE_SHARDS` as concurrent room sizes grow.
+1. **Persistent Streaming WebSockets (`RelayStreamManager`):** Maintains open `REQ` subscriptions across active `wss://` relays with jittered exponential backoff and 16 KB frame enforcement, alongside `chunkAuthors(..., 50)` for accounts following >50 authors.
+2. **NIP-65 Outbox Routing (`kind: 10002`):** Creators sign and broadcast their relay list in **Safety → Advanced / Network**, and followers automatically route author-scoped subscriptions to those relays.
+3. **Relay-First / WebRTC-Assist Mode (`relayFirstMode`):** Constrains WebRTC shard joins to the user's own shard while relying on streaming relays for high-fanout creator feeds, preventing signaling storms.
+4. **Configurable Shard Expansion (`16` / `64` / `128` / `256`):** Selectable in **Safety → Advanced / Network** via `shardCount` so communities can widen topic sharding as concurrent peer density grows.
 
-**Bottom line:** The cryptographic data model (signed Nostr NIP-01 events) already scales to 500K+ users; scaling up is a transport upgrade from polling + WebRTC to streaming Nostr relays + NIP-65.
+**Bottom line:** The cryptographic data model (signed Nostr NIP-01 events) and streaming relay + sharded WebRTC transports are ready for 500K+ user workloads without database or post-format rewrites.
 
 ---
 
@@ -64,8 +64,7 @@ Because Project Tweeter runs with zero central servers, high-volume creators or 
    * Put **Caddy** or **Nginx** in front with automatic Let's Encrypt TLS so the endpoint is served over **`wss://relay.yourdomain.com`** (HTTPS/WSS is required by browsers).
 2. **Configure Project Tweeter (Creator / Influencer):**
    * Open **Safety → Advanced / Network (Signaling & STUN / TURN)**.
-   * Enable **Hybrid Nostr relay sync (mirror & fetch followed posts via WebSocket relays)** so public posts are written to relays in addition to WebRTC shards.
-   * Enable **Use self-hosted WebSocket signaling fallback**, enter `wss://relay.yourdomain.com`, click **Save URL**, and reload the tab.
-3. **Share with Followers (Current UX vs. Future NIP-65):**
-   * *Today:* Followers who want the influencer's dedicated relay enable **Hybrid Nostr relay sync** and point **Use self-hosted WebSocket signaling fallback** to `wss://relay.yourdomain.com` (or use the shared default public relays).
-   * *Planned (NIP-65):* Once `kind: 10002` outbox routing is wired, followers will only need to follow the influencer's `npub`—the app will automatically discover and fetch from the influencer's relay with zero manual settings.
+   * Enable **Hybrid Nostr relay sync** (and optionally **Relay-First / WebRTC-Assist mode**).
+   * Enter `wss://relay.yourdomain.com` in the **NIP-65 Outbox Relay List (`kind: 10002`)** editor and click **Sign & Publish NIP-65 Relay List**.
+3. **Follower Discovery (Automatic via NIP-65):**
+   * Followers with **Hybrid Nostr relay sync** enabled automatically discover `wss://relay.yourdomain.com` from your signed `kind: 10002` event and subscribe to your posts there without manual URL configuration.

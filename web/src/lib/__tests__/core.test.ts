@@ -9,6 +9,7 @@ import {
   DEFAULT_SHARD_COUNT,
   buildRelaySyncFilters,
   getAuthorShard,
+  normalizeShardCount,
   parseIceServersInput,
 } from '../shards';
 import { DEFAULT_SETTINGS } from '../../types/nostr';
@@ -311,8 +312,12 @@ describe('handles: formatHandle', () => {
 });
 
 describe('overlay: bounded-degree scaling', () => {
-  it('sets DEFAULT_SHARD_COUNT to 16', () => {
+  it('sets DEFAULT_SHARD_COUNT to 16 and normalizes configurable shard counts', () => {
     expect(DEFAULT_SHARD_COUNT).toBe(16);
+    expect(normalizeShardCount(64)).toBe(64);
+    expect(normalizeShardCount(256)).toBe(256);
+    expect(normalizeShardCount(99)).toBe(16);
+    expect(getAuthorShard('a'.repeat(64), 64)).toMatch(/^tweeter-shard-\d+$/);
   });
 
   it('prioritizes my shard first, ranks by follow density, and caps at MAX_ACTIVE_SHARDS', () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateBehavioralAutomation } from '../heuristics';
+import { evaluateBehavioralAutomation, passesWotHopFilter } from '../heuristics';
 
 describe('heuristics: evaluateBehavioralAutomation', () => {
   const baseTs = 1_700_000_000;
@@ -57,5 +57,14 @@ describe('heuristics: evaluateBehavioralAutomation', () => {
 
     const res = evaluateBehavioralAutomation(replies, parents);
     expect(res.suspectedAutomated).toBe(false);
+  });
+
+  it('enforces strictMultiPathWot on 2-hop accounts while always allowing 0-hop and 1-hop', () => {
+    expect(passesWotHopFilter(0, 1, true)).toBe(true);
+    expect(passesWotHopFilter(1, 1, true)).toBe(true);
+    expect(passesWotHopFilter(2, 1, false)).toBe(true);
+    expect(passesWotHopFilter(2, 1, true)).toBe(false);
+    expect(passesWotHopFilter(2, 2, true)).toBe(true);
+    expect(passesWotHopFilter(null, 3, false)).toBe(false);
   });
 });

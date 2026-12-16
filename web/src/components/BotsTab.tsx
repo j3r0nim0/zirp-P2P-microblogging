@@ -1,8 +1,10 @@
+import { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { ShieldCheck, UserMinus, UserPlus } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { db } from '../lib/db';
 import { formatHandle, shortKey } from '../lib/handles';
+import { assessPubkey, loadPrefetchedWotContext } from '../lib/heuristics';
 import type { ActiveIdentity } from '../lib/keystore';
 import { mesh } from '../lib/mesh';
 import type { ProfileMetadata } from '../types/nostr';
@@ -10,17 +12,74 @@ import type { ProfileMetadata } from '../types/nostr';
 interface BotsTabProps {
   bots: ProfileMetadata[];
   followedSet: Set<string>;
+  mutedPubkeys?: Set<string>;
   identity: ActiveIdentity | null;
   profilesMap: Map<string, ProfileMetadata>;
 }
 
-export function BotsTab({ bots, followedSet, identity, profilesMap }: BotsTabProps) {
+interface RankedBotEntry {
+  bot: ProfileMetadata;
+  tier: number;
+  inWot: boolean;
+}
+
+export function BotsTab({
+  bots,
+  followedSet,
+  mutedPubkeys,
+  identity,
+  profilesMap,
+}: BotsTabProps) {
+  const [onlyWot, setOnlyWot] = useState(false);
+
   const operatorClaims = useLiveQuery(
     () => db.follows.where('marker').equals('operator-of').toArray(),
     [],
     []
   );
   const claimIds = new Set(operatorClaims.map((e) => `${e.follower}:${e.target}`));
+
+  const rankedBots = useLiveQuery(
+    async (): Promise<RankedBotEntry[]> => {
+      const [blacklist, prefetched] = await Promise.all([
+        db.blacklist.toArray(),
+        loadPrefetchedWotContext(identity?.pubkey),
+      ]);
+      const localMuted = new Set(blacklist.filter((b) => b.type === 'pubkey').map((b) => b.key));
+      const entries: RankedBotEntry[] = [];
+
+      for (const bot of bots) {
+        if (mutedPubkeys?.has(bot.pubkey) || localMuted.has(bot.pubkey)) continue;
+        const trust = await assessPubkey(bot.pubkey, identity?.pubkey, {
+          skipBehavioral: true,
+          prefetched,
+        });
+        if (trust.isQuarantined) continue;
+
+        const isFollowed = followedSet.has(bot.pubkey);
+        const isOwned = Boolean(identity && bot.operator === identity.pubkey);
+        const verifiedOpFollowed = Boolean(
+          trust.verifiedOperator &&
+            (followedSet.has(trust.verifiedOperator) || trust.verifiedOperator === identity?.pubkey)
+        );
+        const inWot =
+          isFollowed || isOwned || verifiedOpFollowed || trust.hop === 1 || trust.hop === 2;
+
+        if (onlyWot && !inWot) continue;
+
+        const tier = isFollowed || isOwned ? 0 : verifiedOpFollowed || trust.hop !== null ? 1 : 2;
+        entries.push({ bot, tier, inWot });
+      }
+
+      entries.sort((a, b) => {
+        if (a.tier !== b.tier) return a.tier - b.tier;
+        return b.bot.updated_at - a.bot.updated_at;
+      });
+      return entries;
+    },
+    [bots, followedSet.size, mutedPubkeys?.size ?? 0, identity?.pubkey, onlyWot],
+    []
+  );
 
   return (
     <div className="p-4">
@@ -30,16 +89,25 @@ export function BotsTab({ bots, followedSet, identity, profilesMap }: BotsTabPro
           Bots are hidden from your Home timeline by default. Follow a bot here to receive its
           posts—every followed headless bot also acts as a 24/7 mesh seed peer.
         </p>
+        <label className="mt-2.5 flex cursor-pointer items-center justify-between gap-3 border-t border-zinc-800/80 pt-2.5 text-zinc-300">
+          <span>Only show bots in my Web of Trust (1-hop / 2-hop / operator-vouched)</span>
+          <input
+            type="checkbox"
+            checked={onlyWot}
+            onChange={(e) => setOnlyWot(e.target.checked)}
+            className="h-4 w-4 accent-sky-500"
+          />
+        </label>
       </div>
 
-      {bots.length === 0 ? (
+      {rankedBots.length === 0 ? (
         <div className="py-10 text-center text-sm text-zinc-500">
-          No bots discovered yet. Bots connected to your mesh shard or followed by your 1-hop
-          peers will appear here automatically.
+          No matching bots discovered yet. Bots connected to your mesh shard or followed by your
+          1-hop peers will appear here automatically.
         </div>
       ) : (
         <ul className="divide-y divide-zinc-800/70 rounded-xl border border-zinc-800/80">
-          {bots.map((bot) => {
+          {rankedBots.map(({ bot, inWot }) => {
             const isFollowing = followedSet.has(bot.pubkey);
             const isVerified = Boolean(
               bot.operator && claimIds.has(`${bot.operator}:${bot.pubkey}`)
@@ -60,6 +128,12 @@ export function BotsTab({ bots, followedSet, identity, profilesMap }: BotsTabPro
                         {formatHandle(bot.name, bot.pubkey)}
                       </span>
                       <span className="font-mono text-xs text-zinc-500">{shortKey(bot.pubkey)}</span>
+
+                      {inWot && !isFollowing && (
+                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                          WoT Vouched
+                        </span>
+                      )}
 
                       {isVerified && bot.operator && (
                         <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">

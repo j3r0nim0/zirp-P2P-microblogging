@@ -5,9 +5,20 @@ export interface TrustAssessment {
   pathCount: number;
   isQuarantined: boolean;
   quarantineReason?: string;
+  reclassifiedAsBot?: boolean;
   suspectedAutomated: boolean;
   automationReason?: string;
   verifiedOperator?: string;
+}
+
+export function passesWotHopFilter(
+  hop: 0 | 1 | 2 | null,
+  pathCount: number,
+  strictMultiPathWot = false
+): boolean {
+  if (hop === 0 || hop === 1) return true;
+  if (hop === 2) return !strictMultiPathWot || pathCount >= 2;
+  return false;
 }
 
 export interface BehavioralAssessment {
@@ -218,23 +229,36 @@ export async function assessPubkey(
     }
   }
 
-  // 3. Subscribed NIP-32 Moderator Labels (kind: 1985)
+  // 3. Subscribed NIP-32 Moderator Labels (kind: 1985, pubkey-level)
   const subscribedMods =
     prefetched?.subscribedMods ?? new Set((await db.mod_packs.toArray()).map((m) => m.pubkey));
   if (subscribedMods.size > 0) {
     const labels = await db.mod_labels
       .where('targetPubkey')
       .equals(targetPubkey)
-      .filter((l) => subscribedMods.has(l.moderator))
+      .filter((l) => subscribedMods.has(l.moderator) && !l.targetEventId)
       .toArray();
 
     if (labels.length > 0) {
+      const onlyUnlabeledBot = labels.every((l) => l.label === 'unlabeled-bot');
+      if (onlyUnlabeledBot) {
+        return {
+          hop,
+          pathCount,
+          isQuarantined: false,
+          reclassifiedAsBot: true,
+          suspectedAutomated: true,
+          automationReason: 'Labeled "unlabeled-bot" by subscribed moderator',
+          verifiedOperator,
+        };
+      }
+      const nonBotLabel = labels.find((l) => l.label !== 'unlabeled-bot') ?? labels[0];
       return {
         hop,
         pathCount,
         isQuarantined: true,
-        quarantineReason: `Labeled "${labels[0].label}" by subscribed moderator`,
-        suspectedAutomated: labels[0].label === 'unlabeled-bot',
+        quarantineReason: `Labeled "${nonBotLabel.label}" by subscribed moderator`,
+        suspectedAutomated: labels.some((l) => l.label === 'unlabeled-bot'),
         verifiedOperator,
       };
     }
@@ -244,30 +268,45 @@ export async function assessPubkey(
   const reports = await db.reports.where('targetPubkey').equals(targetPubkey).toArray();
   const oneHopReporters = new Set<string>();
   const twoHopReporters = new Set<string>();
+  const countedReports: typeof reports = [];
 
   for (const r of reports) {
-    if (oneHopSet.has(r.reporter)) oneHopReporters.add(r.reporter);
-    else if (twoHopSet.has(r.reporter)) twoHopReporters.add(r.reporter);
+    if (oneHopSet.has(r.reporter)) {
+      oneHopReporters.add(r.reporter);
+      countedReports.push(r);
+    } else if (twoHopSet.has(r.reporter)) {
+      twoHopReporters.add(r.reporter);
+      countedReports.push(r);
+    }
   }
 
-  if (oneHopReporters.size >= settings.wotReportThreshold1Hop) {
+  if (
+    oneHopReporters.size >= settings.wotReportThreshold1Hop ||
+    twoHopReporters.size >= settings.wotReportThreshold2Hop
+  ) {
+    const onlyUnlabeledBot = countedReports.every((r) => r.category === 'unlabeled-bot');
+    const reason =
+      oneHopReporters.size >= settings.wotReportThreshold1Hop
+        ? `Flagged by ${oneHopReporters.size} followed peers`
+        : `Flagged by ${twoHopReporters.size} 2-hop peers`;
+
+    if (onlyUnlabeledBot) {
+      return {
+        hop,
+        pathCount,
+        isQuarantined: false,
+        reclassifiedAsBot: true,
+        suspectedAutomated: true,
+        automationReason: `${reason} (unlabeled-bot)`,
+        verifiedOperator,
+      };
+    }
     return {
       hop,
       pathCount,
       isQuarantined: true,
-      quarantineReason: `Flagged by ${oneHopReporters.size} followed peers`,
-      suspectedAutomated: reports.some((r) => r.category === 'unlabeled-bot'),
-      verifiedOperator,
-    };
-  }
-
-  if (twoHopReporters.size >= settings.wotReportThreshold2Hop) {
-    return {
-      hop,
-      pathCount,
-      isQuarantined: true,
-      quarantineReason: `Flagged by ${twoHopReporters.size} 2-hop peers`,
-      suspectedAutomated: reports.some((r) => r.category === 'unlabeled-bot'),
+      quarantineReason: reason,
+      suspectedAutomated: countedReports.some((r) => r.category === 'unlabeled-bot'),
       verifiedOperator,
     };
   }
@@ -290,4 +329,44 @@ export async function assessPubkey(
     automationReason,
     verifiedOperator,
   };
+}
+
+/**
+ * Evaluates event-level quarantine via subscribed NIP-32 labels (`e` tag)
+ * or WoT NIP-56 consensus reports targeting a specific `eventId`.
+ */
+export async function assessEventQuarantine(
+  eventId: string,
+  myPubkey?: string,
+  prefetched?: PrefetchedWotContext
+): Promise<boolean> {
+  const settings = await getSettings();
+  const ctx = prefetched ?? (await loadPrefetchedWotContext(myPubkey));
+
+  if (ctx.subscribedMods.size > 0) {
+    const labels = await db.mod_labels
+      .where('targetEventId')
+      .equals(eventId)
+      .filter((l) => ctx.subscribedMods.has(l.moderator) && l.label !== 'unlabeled-bot')
+      .toArray();
+    if (labels.length > 0) return true;
+  }
+
+  const reports = await db.reports
+    .where('targetEventId')
+    .equals(eventId)
+    .filter((r) => r.category !== 'unlabeled-bot')
+    .toArray();
+  if (reports.length === 0) return false;
+
+  const oneHop = new Set<string>();
+  const twoHop = new Set<string>();
+  for (const r of reports) {
+    if (ctx.oneHopSet.has(r.reporter)) oneHop.add(r.reporter);
+    else if (ctx.twoHopSet.has(r.reporter)) twoHop.add(r.reporter);
+  }
+  return (
+    oneHop.size >= settings.wotReportThreshold1Hop ||
+    twoHop.size >= settings.wotReportThreshold2Hop
+  );
 }
