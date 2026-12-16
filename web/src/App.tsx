@@ -406,10 +406,11 @@ export default function App() {
 
   async function handleConnectNip07() {
     setNip07Error(null);
+    const prevPubkey = identity?.pubkey;
     try {
       const next = await loadOrCreateIdentity(true);
       setIdentity(next);
-      mesh.setMyPubkey(next.pubkey);
+      await mesh.switchIdentitySession(next.pubkey, prevPubkey);
       setExportedNsec(null);
       setExportedMnemonic(null);
     } catch (err) {
@@ -481,6 +482,7 @@ export default function App() {
       return;
     }
     try {
+      const prevPubkey = identity?.pubkey;
       const trimmed = importNsecInput.trim();
       const words = trimmed.split(/\s+/);
       let restored: ActiveIdentity;
@@ -492,7 +494,7 @@ export default function App() {
         restored = await importLocalNsec(trimmed);
       }
       setIdentity(restored);
-      mesh.setMyPubkey(restored.pubkey);
+      await mesh.switchIdentitySession(restored.pubkey, prevPubkey);
       setExportedNsec(null);
       setExportedMnemonic(null);
       setImportNsecInput('');

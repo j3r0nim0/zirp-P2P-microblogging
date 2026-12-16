@@ -907,6 +907,42 @@ async fn health(
     Ok(Json(HealthResponse { status: "ok" }))
 }
 
+fn build_public_invite_url(raw_base: Option<&str>, npub: &str) -> String {
+    let fallback = format!("nostr:{npub}");
+    let Some(base) = raw_base
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    else {
+        return fallback;
+    };
+
+    if base
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#'))
+    {
+        warn!("Ignoring invalid SEED_PUBLIC_APP_URL; falling back to nostr: URI");
+        return fallback;
+    }
+
+    let valid = if let Some(rest) = base.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        !authority.is_empty()
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = authority.split(':').next().unwrap_or("");
+        host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+    } else {
+        false
+    };
+
+    if !valid {
+        warn!("Ignoring invalid SEED_PUBLIC_APP_URL; falling back to nostr: URI");
+        return fallback;
+    }
+
+    format!("{base}/?follow={npub}")
+}
+
 async fn info_endpoint(
     headers: HeaderMap,
     State(state): State<Arc<SeedState>>,
@@ -920,12 +956,10 @@ async fn info_endpoint(
         .ok()
         .and_then(Result::ok)
         .unwrap_or(0);
-    let invite_url = std::env::var("SEED_PUBLIC_APP_URL")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .map(|base_url| format!("{base_url}/?follow={}", state.npub))
-        .unwrap_or_else(|| format!("nostr:{}", state.npub));
+    let invite_url = build_public_invite_url(
+        std::env::var("SEED_PUBLIC_APP_URL").ok().as_deref(),
+        &state.npub,
+    );
     Ok(Json(InfoResponse {
         pubkey_hex: state.pubkey_hex.clone(),
         npub: state.npub.clone(),
@@ -1787,5 +1821,27 @@ mod tests {
         let sig = Signature::try_from(sig_bytes.as_slice()).unwrap();
         let vk = VerifyingKey::from_bytes(&hex::decode(&follow_ev.pubkey).unwrap()).unwrap();
         assert!(vk.verify_raw(&id_bytes, &sig).is_ok());
+    }
+
+    #[test]
+    fn build_public_invite_url_validates_scheme_and_falls_back_to_nostr_uri() {
+        let npub = "npub1yjf75lmywyy9luc20ylva7gg28gk00g4jcy3xyh45u79es4f9amspkuv5g";
+        let fallback = format!("nostr:{npub}");
+
+        assert_eq!(build_public_invite_url(None, npub), fallback);
+        assert_eq!(build_public_invite_url(Some("   "), npub), fallback);
+        assert_eq!(
+            build_public_invite_url(Some("https://zirp.example/app/"), npub),
+            format!("https://zirp.example/app/?follow={npub}")
+        );
+        assert_eq!(
+            build_public_invite_url(Some("http://localhost:5173/"), npub),
+            format!("http://localhost:5173/?follow={npub}")
+        );
+
+        assert_eq!(build_public_invite_url(Some("javascript:alert(1)"), npub), fallback);
+        assert_eq!(build_public_invite_url(Some("http://remote.example"), npub), fallback);
+        assert_eq!(build_public_invite_url(Some("https://zirp.example/?x=1"), npub), fallback);
+        assert_eq!(build_public_invite_url(Some("https://user:pass@zirp.example"), npub), fallback);
     }
 }

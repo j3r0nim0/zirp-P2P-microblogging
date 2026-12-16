@@ -146,6 +146,10 @@ export type WorkerRequest =
         content: string;
       };
       targetBits: number;
+    }
+  | {
+      type: 'RESET_WORKER_SESSION';
+      requestId: string;
     };
 
 export type WorkerResponse =
@@ -170,6 +174,10 @@ export type WorkerResponse =
       id: string;
       bits: number;
       error?: string;
+    }
+  | {
+      type: 'RESET_RESULT';
+      requestId: string;
     };
 
 export interface MeshStatus {

@@ -237,6 +237,25 @@ class MeshController {
     }
   }
 
+  public async switchIdentitySession(nextPubkey: string, prevPubkey?: string): Promise<void> {
+    if (prevPubkey && prevPubkey !== nextPubkey) {
+      await db.blacklist.clear();
+      await db.events
+        .where('[pubkey+created_at]')
+        .between([prevPubkey, 0], [prevPubkey, Number.MAX_SAFE_INTEGER])
+        .filter((e) => e.kind === 10000)
+        .delete();
+    }
+    await this.callWorker({
+      type: 'RESET_WORKER_SESSION',
+      requestId: crypto.randomUUID(),
+    }).catch(() => {});
+    this.setMyPubkey(nextPubkey);
+    if (this.isLeader) {
+      void this.syncBotsFromRelays();
+    }
+  }
+
   public getStatus(): MeshStatus {
     return {
       isLeader: this.isLeader,
@@ -1442,10 +1461,27 @@ class MeshController {
     identity: ActiveIdentity,
     marker?: string
   ): Promise<void> {
+    if (targetPubkey === WELCOME_BOT_PUBKEY) {
+      const edgeId = `${identity.pubkey}:${WELCOME_BOT_PUBKEY}`;
+      const existing = await db.follows.get(edgeId);
+      if (!existing) {
+        await db.follows.put({
+          id: edgeId,
+          follower: identity.pubkey,
+          target: WELCOME_BOT_PUBKEY,
+          hop: 1,
+          added_at: Math.floor(Date.now() / 1000),
+        });
+      }
+      return;
+    }
+
     const existingEdges = await db.follows.where('follower').equals(identity.pubkey).toArray();
     if (existingEdges.some((e) => e.target === targetPubkey)) return;
 
-    const nextEdges = [...existingEdges, { target: targetPubkey, marker }];
+    const nextEdges = [...existingEdges, { target: targetPubkey, marker }].filter(
+      (e) => e.target !== WELCOME_BOT_PUBKEY
+    );
     const tags = nextEdges.map((e) =>
       e.marker ? ['p', e.target, '', e.marker] : ['p', e.target]
     );
@@ -1459,7 +1495,7 @@ class MeshController {
       },
       identity
     );
-    if (this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
+    if (this.isLeader) {
       if (!(this.relayFirstMode && this.hybridRelaySync)) {
         this.joinShard(getAuthorShard(targetPubkey, this.shardCount));
       }
@@ -1475,12 +1511,31 @@ class MeshController {
     identity: ActiveIdentity,
     marker?: string
   ): Promise<boolean> {
+    if (targetPubkey === WELCOME_BOT_PUBKEY) {
+      const edgeId = `${identity.pubkey}:${WELCOME_BOT_PUBKEY}`;
+      const existing = await db.follows.get(edgeId);
+      if (existing) {
+        await db.follows.delete(edgeId);
+        return false;
+      }
+      await db.follows.put({
+        id: edgeId,
+        follower: identity.pubkey,
+        target: WELCOME_BOT_PUBKEY,
+        hop: 1,
+        added_at: Math.floor(Date.now() / 1000),
+      });
+      return true;
+    }
+
     const existingEdges = await db.follows.where('follower').equals(identity.pubkey).toArray();
     const alreadyFollowing = existingEdges.some((e) => e.target === targetPubkey);
 
-    const nextEdges = alreadyFollowing
-      ? existingEdges.filter((e) => e.target !== targetPubkey)
-      : [...existingEdges, { target: targetPubkey, marker }];
+    const nextEdges = (
+      alreadyFollowing
+        ? existingEdges.filter((e) => e.target !== targetPubkey)
+        : [...existingEdges, { target: targetPubkey, marker }]
+    ).filter((e) => e.target !== WELCOME_BOT_PUBKEY);
 
     const tags = nextEdges.map((e) =>
       e.marker ? ['p', e.target, '', e.marker] : ['p', e.target]
@@ -1496,13 +1551,13 @@ class MeshController {
       identity
     );
 
-    if (!alreadyFollowing && this.isLeader && targetPubkey !== WELCOME_BOT_PUBKEY) {
+    if (!alreadyFollowing && this.isLeader) {
       if (!(this.relayFirstMode && this.hybridRelaySync)) {
         this.joinShard(getAuthorShard(targetPubkey, this.shardCount));
       }
       this.emitStatus();
     }
-    if (this.isLeader && this.hybridRelaySync && targetPubkey !== WELCOME_BOT_PUBKEY) {
+    if (this.isLeader && this.hybridRelaySync) {
       void this.relayStream.updateFilters((relayUrl) => this.buildLiveStreamFilters(relayUrl));
     }
 
@@ -1519,16 +1574,20 @@ class MeshController {
     claimed: boolean,
     identity: ActiveIdentity
   ): Promise<void> {
+    if (botPubkey === WELCOME_BOT_PUBKEY) return;
+
     const existingEdges = await db.follows.where('follower').equals(identity.pubkey).toArray();
     const hasEdge = existingEdges.some((e) => e.target === botPubkey);
 
-    const nextEdges = hasEdge
-      ? existingEdges.map((e) =>
-          e.target === botPubkey ? { ...e, marker: claimed ? 'operator-of' : undefined } : e
-        )
-      : claimed
-        ? [...existingEdges, { target: botPubkey, marker: 'operator-of' }]
-        : existingEdges;
+    const nextEdges = (
+      hasEdge
+        ? existingEdges.map((e) =>
+            e.target === botPubkey ? { ...e, marker: claimed ? 'operator-of' : undefined } : e
+          )
+        : claimed
+          ? [...existingEdges, { target: botPubkey, marker: 'operator-of' }]
+          : existingEdges
+    ).filter((e) => e.target !== WELCOME_BOT_PUBKEY);
 
     const tags = nextEdges.map((e) =>
       e.marker ? ['p', e.target, '', e.marker] : ['p', e.target]
@@ -1544,7 +1603,7 @@ class MeshController {
       identity
     );
 
-    if (claimed && this.isLeader && botPubkey !== WELCOME_BOT_PUBKEY) {
+    if (claimed && this.isLeader) {
       void this.joinWotShards();
       if (this.hybridRelaySync) {
         void this.relayStream.updateFilters((relayUrl) => this.buildLiveStreamFilters(relayUrl));
