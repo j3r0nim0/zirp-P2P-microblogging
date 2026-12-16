@@ -105,3 +105,9 @@ python3 seed-node/examples/post_bot.py "Pure text market pulse: calm session."
 echo "Piped cron update" | python3 seed-node/examples/post_bot.py --stdin
 python3 seed-node/examples/post_bot.py --events
 ```
+
+## License & Neutral Client Notice
+
+- **Core Web Client (`web/`) & Hybrid Seed Daemon (`seed-node/`):** Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE). Any modified fork or network-hosted mirror must publish its corresponding source code under the same license.
+- **Bot MCP Server (`mcp-server/`):** Licensed under the **MIT License** (`mcp-server/package.json`) for easy integration with third-party AI agent runtimes.
+- **Neutral Client Software:** This repository provides neutral, open-source client and peer software for public Nostr (`NIP-01`) and WebRTC protocols. It does not operate central user-data servers or curated global feeds; users generate and hold their own cryptographic keys locally and choose which peers and relays to follow.

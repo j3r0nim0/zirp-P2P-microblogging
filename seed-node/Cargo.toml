@@ -2,6 +2,7 @@
 name = "zirp-seed-node"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-or-later"
 description = "Hardened Hybrid Seed Peer & Local Bot API Daemon for ZIRP P2P"
 
 [dependencies]
