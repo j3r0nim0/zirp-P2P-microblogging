@@ -1,14 +1,25 @@
 import { nip19 } from 'nostr-tools';
 
 /**
- * Decodes an `npub1…` or 64-char hex pubkey into lowercase 64-char hex, or null.
+ * Decodes an `npub1…`, `nostr:npub1…`, `?follow=npub1…` URL, or 64-char hex pubkey
+ * into lowercase 64-char hex, or null.
  */
 export function decodePubkeyInput(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (/^[0-9a-f]{64}$/i.test(trimmed)) return trimmed.toLowerCase();
-  if (trimmed.startsWith('npub1')) {
+  let candidate = raw.trim();
+  if (/^https?:\/\//i.test(candidate)) {
     try {
-      const decoded = nip19.decode(trimmed);
+      const follow = new URL(candidate).searchParams.get('follow');
+      if (!follow) return null;
+      candidate = follow.trim();
+    } catch {
+      return null;
+    }
+  }
+  candidate = candidate.replace(/^nostr:/i, '').trim();
+  if (/^[0-9a-f]{64}$/i.test(candidate)) return candidate.toLowerCase();
+  if (candidate.toLowerCase().startsWith('npub1')) {
+    try {
+      const decoded = nip19.decode(candidate.toLowerCase());
       if (decoded.type === 'npub' && typeof decoded.data === 'string') {
         return decoded.data;
       }
@@ -17,6 +28,29 @@ export function decodePubkeyInput(raw: string): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Builds a shareable invite target for QR codes and copy buttons.
+ * Uses `?follow=<npub>` on HTTP(S) origins (including IPFS/Arweave gateways),
+ * and falls back to domainless `nostr:<npub>` (NIP-21) on `file://` or opaque origins
+ * so local filesystem paths are never leaked.
+ */
+export function getInviteTarget(
+  npub: string,
+  loc: Pick<Location, 'protocol' | 'origin' | 'pathname'> | undefined = typeof window !== 'undefined'
+    ? window.location
+    : undefined
+): string {
+  if (
+    loc &&
+    (loc.protocol === 'http:' || loc.protocol === 'https:') &&
+    loc.origin &&
+    loc.origin !== 'null'
+  ) {
+    return `${loc.origin}${loc.pathname}?follow=${npub}`;
+  }
+  return `nostr:${npub}`;
 }
 
 /**
