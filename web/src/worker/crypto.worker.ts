@@ -541,15 +541,27 @@ self.onmessage = async (msg: MessageEvent<WorkerRequest>) => {
   }
 
   if (req.type === 'MINE_POW') {
-    const mined = mineNip13Nonce(req.unsigned, req.targetBits);
-    const res: WorkerResponse = {
-      type: 'POW_RESULT',
-      requestId: req.requestId,
-      tags: mined.tags,
-      id: mined.id,
-      bits: mined.bits,
-    };
-    self.postMessage(res);
+    try {
+      const mined = mineNip13Nonce(req.unsigned, req.targetBits);
+      const res: WorkerResponse = {
+        type: 'POW_RESULT',
+        requestId: req.requestId,
+        tags: mined.tags,
+        id: mined.id,
+        bits: mined.bits,
+      };
+      self.postMessage(res);
+    } catch (err) {
+      const res: WorkerResponse = {
+        type: 'POW_RESULT',
+        requestId: req.requestId,
+        tags: req.unsigned.tags,
+        id: '',
+        bits: 0,
+        error: err instanceof Error ? err.message : 'PoW mining failed',
+      };
+      self.postMessage(res);
+    }
     return;
   }
 
