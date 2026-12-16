@@ -133,6 +133,92 @@ pub(crate) fn is_valid_peer_url(raw: &str) -> bool {
     }
 }
 
+fn is_private_or_reserved_relay_host(raw_host: &str) -> bool {
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+
+    if host.is_empty()
+        || host.contains('%')
+        || host == "localhost"
+        || host == "0.0.0.0"
+        || host == "::1"
+        || host == "::"
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+
+    if host.starts_with("0.")
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+    {
+        return true;
+    }
+
+    if let Some(rest) = host.strip_prefix("100.") {
+        if let Some((second_str, _)) = rest.split_once('.') {
+            if let Ok(second) = second_str.parse::<u16>() {
+                if (64..=127).contains(&second) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(rest) = host.strip_prefix("172.") {
+        if let Some((second_str, _)) = rest.split_once('.') {
+            if let Ok(second) = second_str.parse::<u16>() {
+                if (16..=31).contains(&second) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Reject IPv6 ULA (fc/fd), link-local (fe80), IPv4-mapped (::ffff / 0:0:0:0:0:ffff),
+    // IPv4-compatible / unspecified (::*), NAT64 (64:ff9b:), 6to4 (2002:), doc/Teredo (2001:db8/2001:0/2001::)
+    if host.starts_with("::")
+        || host.starts_with("fc")
+        || host.starts_with("fd")
+        || host.starts_with("fe80:")
+        || host.starts_with("64:ff9b:")
+        || host.starts_with("2002:")
+        || host.starts_with("2001:db8:")
+        || host.starts_with("2001:0:")
+        || host.starts_with("2001::")
+        || host.starts_with("0:0:0:0:0:ffff:")
+        || host.starts_with("0000:0000:0000:0000:0000:ffff:")
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Validates untrusted Nostr relay URLs (e.g. NIP-65 `kind: 10002`), requiring `wss://`
+/// and blocking localhost, RFC1918, CGNAT, link-local, and IPv6 translation prefixes.
+pub(crate) fn is_public_wss_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("wss://") || !is_valid_peer_url(trimmed) {
+        return false;
+    }
+    let rest = &trimmed[6..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    !is_private_or_reserved_relay_host(host)
+}
+
 /// Bounded per-pubkey hourly ingress rate limiter for peer-received events.
 pub(crate) struct PubkeyRateLimiter {
     capacity: usize,
@@ -409,19 +495,32 @@ pub(crate) fn verify_nostr_event(ev: &NostrEvent) -> Result<(), &'static str> {
             sanitize_text(&ev.content)?;
         }
         6 => {
-            let has_valid_e = ev
+            let e_tag_id = ev
                 .tags
                 .iter()
-                .any(|t| t.first().map(String::as_str) == Some("e") && t.get(1).is_some_and(|id| is_hex64(id)));
-            if !has_valid_e {
-                return Err("Kind 6 repost missing valid e tag");
-            }
+                .find(|t| t.first().map(String::as_str) == Some("e"))
+                .and_then(|t| t.get(1))
+                .filter(|id| is_hex64(id))
+                .ok_or("Kind 6 repost missing valid e tag")?;
             if !ev.content.trim().is_empty() {
                 if let Ok(embedded) = serde_json::from_str::<NostrEvent>(&ev.content) {
                     if embedded.kind != 1 {
                         return Err("Kind 6 embedded event must be kind 1");
                     }
-                    sanitize_text(&embedded.content)?;
+                    if embedded.id != *e_tag_id {
+                        return Err("Kind 6 e tag does not match embedded event id");
+                    }
+                    if let Some(p_pk) = ev
+                        .tags
+                        .iter()
+                        .find(|t| t.first().map(String::as_str) == Some("p"))
+                        .and_then(|t| t.get(1))
+                    {
+                        if p_pk != &embedded.pubkey {
+                            return Err("Kind 6 p tag does not match embedded event pubkey");
+                        }
+                    }
+                    verify_nostr_event(&embedded)?;
                 } else {
                     return Err("Kind 6 content must be empty or valid kind 1 JSON");
                 }
@@ -436,7 +535,7 @@ pub(crate) fn verify_nostr_event(ev: &NostrEvent) -> Result<(), &'static str> {
             }
             for tag in &ev.tags {
                 let valid = tag.first().map(String::as_str) == Some("r")
-                    && tag.get(1).is_some_and(|u| u.starts_with("wss://") && is_valid_peer_url(u))
+                    && tag.get(1).is_some_and(|u| is_public_wss_relay_url(u))
                     && tag.len() <= 3
                     && (tag.len() < 3 || matches!(tag[2].as_str(), "read" | "write"));
                 if !valid {
@@ -557,9 +656,35 @@ pub(crate) async fn handle_peer_text_with_limiter(
         return false;
     };
 
+    if !is_hex64(&ev.id) || !is_hex64(&ev.pubkey) {
+        state
+            .metrics
+            .peer_events_rejected_invalid
+            .fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+
     {
         let guard = seen_ids.lock().await;
         if guard.contains(&ev.id) {
+            return false;
+        }
+    }
+
+    {
+        let cache_ids = state.cache_ids.read().await;
+        if cache_ids.contains(&ev.id) {
+            return false;
+        }
+    }
+
+    {
+        let mut limiter = pubkey_limiter.lock().await;
+        if !limiter.check_and_record(&ev.pubkey, Instant::now()) {
+            state
+                .metrics
+                .peer_events_dropped_rate_or_pow
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
     }
@@ -591,29 +716,10 @@ pub(crate) async fn handle_peer_text_with_limiter(
     }
 
     {
-        let mut limiter = pubkey_limiter.lock().await;
-        if !limiter.check_and_record(&ev.pubkey, Instant::now()) {
-            state
-                .metrics
-                .peer_events_dropped_rate_or_pow
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-    }
-
-    {
         let mut guard = seen_ids.lock().await;
         if !guard.insert(ev.id.clone()) {
             return false;
         }
-    }
-
-    let already_cached = {
-        let cache_ids = state.cache_ids.read().await;
-        cache_ids.contains(&ev.id)
-    };
-    if already_cached {
-        return false;
     }
 
     let accepted = cache_and_broadcast_peer(state, ev).await;
@@ -1037,5 +1143,71 @@ mod tests {
         assert_eq!(parse_peer_event(&relay_frame).unwrap().id, relay_ev.id);
         assert!(handle_peer_text_with_limiter(&relay_frame, &seen, &limiter, &state).await);
         assert_eq!(state.metrics.peer_events_accepted.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn verify_nostr_event_verifies_kind_6_embedded_signature_and_public_kind_10002_relays() {
+        let signer = SigningKey::random(&mut rand::rngs::OsRng);
+        let victim = SigningKey::random(&mut rand::rngs::OsRng);
+        let now = now_secs();
+
+        let real_inner = sign_custom_event(&victim, 1, now, vec![], "Real signed post.");
+        let valid_repost = sign_custom_event(
+            &signer,
+            6,
+            now,
+            vec![
+                vec!["e".to_string(), real_inner.id.clone()],
+                vec!["p".to_string(), real_inner.pubkey.clone()],
+            ],
+            &serde_json::to_string(&real_inner).unwrap(),
+        );
+        assert!(verify_nostr_event(&valid_repost).is_ok());
+
+        // Forged embedded signature must be rejected (RT-01)
+        let mut forged_inner = real_inner.clone();
+        forged_inner.content = "Forged inner post content".to_string();
+        let forged_repost = sign_custom_event(
+            &signer,
+            6,
+            now,
+            vec![
+                vec!["e".to_string(), forged_inner.id.clone()],
+                vec!["p".to_string(), forged_inner.pubkey.clone()],
+            ],
+            &serde_json::to_string(&forged_inner).unwrap(),
+        );
+        assert!(verify_nostr_event(&forged_repost).is_err());
+
+        // Mismatched e-tag must be rejected
+        let mismatched_tag_repost = sign_custom_event(
+            &signer,
+            6,
+            now,
+            vec![vec!["e".to_string(), "11".repeat(32)]],
+            &serde_json::to_string(&real_inner).unwrap(),
+        );
+        assert!(verify_nostr_event(&mismatched_tag_repost).is_err());
+
+        // kind: 10002 must reject private/loopback/IPv6-translation wss URLs (RT-04)
+        for bad_relay in [
+            "wss://127.0.0.1:8787",
+            "wss://[::1]/ws",
+            "wss://[::127.0.0.1]/ws",
+            "wss://[64:ff9b::127.0.0.1]/ws",
+            "wss://192.168.1.10/ws",
+        ] {
+            let bad_k10002 = sign_custom_event(
+                &signer,
+                10002,
+                now,
+                vec![vec!["r".to_string(), bad_relay.to_string()]],
+                "",
+            );
+            assert!(
+                verify_nostr_event(&bad_k10002).is_err(),
+                "Expected kind: 10002 to reject {bad_relay}"
+            );
+        }
     }
 }

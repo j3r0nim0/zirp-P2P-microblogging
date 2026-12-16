@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
 use tokio_tungstenite::tungstenite::{
     protocol::WebSocketConfig, Message as TungsteniteMessage,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use unicode_normalization::UnicodeNormalization;
 
 mod p2p;
@@ -399,15 +399,16 @@ pub(crate) fn link_patterns() -> &'static Vec<Regex> {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         vec![
-            Regex::new(r"(?i)https?://").unwrap(),
+            Regex::new(r"[A-Za-z][A-Za-z0-9+.-]{1,15}://").unwrap(),
             Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:magnet|ipfs|ipns|ftp|ftps|ws|wss|file|data|javascript|vbscript|mailto|tel):").unwrap(),
+            Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:sms|bitcoin|lightning|ethereum|solana|nostr|web\+nostr|geo):[A-Za-z0-9+?/]+").unwrap(),
             Regex::new(r"(?i)(?:^|[^A-Za-z0-9])www\.").unwrap(),
             Regex::new(r"(?i)\.onion(?:$|[^A-Za-z0-9])").unwrap(),
             Regex::new(r"(?i)(?:\[\s*(?:dot|\.)\s*\]|\(\s*(?:dot|\.)\s*\)|\{\s*(?:dot|\.)\s*\}|[ \t]+dot[ \t]+)").unwrap(),
             Regex::new(r"(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?[\u{3002}\u{FE52}](?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,32})(?:$|[^A-Za-z0-9])").unwrap(),
             Regex::new(r"(?:^|[^0-9])(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(?:$|[^0-9])").unwrap(),
             Regex::new(r"\[[0-9A-Fa-f:]*:[0-9A-Fa-f:]*\]").unwrap(),
-            Regex::new(r"(?:^|[^0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})(?:$|[^0-9A-Fa-f:])").unwrap(),
+            Regex::new(r"(?:^|[^0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:)(?:$|[^0-9A-Fa-f:])").unwrap(),
             Regex::new(r"(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.(?:[A-Za-z]{2,24}|xn--[A-Za-z0-9-]{2,32})(?:$|[^A-Za-z0-9])").unwrap(),
         ]
     })
@@ -731,6 +732,7 @@ async fn relay_publisher_loop(
                         }
                     }
                 }
+                let mut relay_ingress_times: VecDeque<Instant> = VecDeque::with_capacity(240);
                 loop {
                     tokio::select! {
                         recv_res = rx.recv() => {
@@ -749,6 +751,23 @@ async fn relay_publisher_loop(
                         frame = read.next() => {
                             match frame {
                                 Some(Ok(TungsteniteMessage::Text(txt))) => {
+                                    let now = Instant::now();
+                                    while let Some(&front) = relay_ingress_times.front() {
+                                        if now.duration_since(front) >= Duration::from_secs(60) {
+                                            relay_ingress_times.pop_front();
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if relay_ingress_times.len() >= 240 {
+                                        state
+                                            .metrics
+                                            .peer_events_dropped_rate_or_pow
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                    relay_ingress_times.push_back(now);
+
                                     if sync_follows && txt.trim_start().starts_with("[\"EVENT\"") {
                                         if let Some(ev) = p2p::parse_peer_event(&txt) {
                                             let is_followed = {
@@ -772,7 +791,14 @@ async fn relay_publisher_loop(
                                         .filter(|c| !c.is_control())
                                         .take(240)
                                         .collect();
-                                    info!("Relay {relay_url} <- {safe}");
+                                    let trimmed = txt.trim_start();
+                                    if trimmed.starts_with("[\"NOTICE\"")
+                                        || (trimmed.starts_with("[\"OK\"") && trimmed.contains(",false,"))
+                                    {
+                                        warn!("Relay {relay_url} <- {safe}");
+                                    } else {
+                                        debug!("Relay {relay_url} <- {safe}");
+                                    }
                                 }
                                 Some(Ok(TungsteniteMessage::Ping(payload))) => {
                                     if write.send(TungsteniteMessage::Pong(payload)).await.is_err() {
@@ -1502,6 +1528,11 @@ mod tests {
         assert!(sanitize_text("go to evil。com").is_err());
         assert!(sanitize_text("ping [2606:4700:4700::1111] now").is_err());
         assert!(sanitize_text("ping 2001:db8::1 now").is_err());
+        assert!(sanitize_text("ping 2001:db8:: now").is_err());
+        assert!(sanitize_text("join tg://resolve?domain=scam").is_err());
+        assert!(sanitize_text("send bitcoin:bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh").is_err());
+        assert!(sanitize_text("text sms:+15551234567 now").is_err());
+        assert!(sanitize_text("nostr: pure text mesh").is_ok());
     }
 
     #[test]

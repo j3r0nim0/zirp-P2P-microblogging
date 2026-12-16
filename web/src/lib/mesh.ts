@@ -143,9 +143,14 @@ class MeshController {
         return;
       }
       if (data.type === 'PUBLISH_EVENT_ID' && data.eventId && this.isLeader) {
-        // Load verified event from IndexedDB — never trust raw BroadcastChannel payloads
+        // Load verified self-authored event from IndexedDB — never trust raw BroadcastChannel payloads
         const stored = await db.events.get(data.eventId);
-        if (stored && stored.kind !== 10000) {
+        if (
+          stored &&
+          stored.kind !== 10000 &&
+          stored.pubkey !== WELCOME_BOT_PUBKEY &&
+          Boolean(this.myPubkey && stored.pubkey === this.myPubkey)
+        ) {
           const { id, pubkey, created_at, kind, tags, content, sig } = stored;
           const verifiedEvent: NostrEvent = { id, pubkey, created_at, kind, tags, content, sig };
           this.gossipEvents([verifiedEvent]);
