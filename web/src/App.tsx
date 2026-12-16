@@ -28,7 +28,7 @@ import { BotsTab } from './components/BotsTab';
 import { ModerationTab } from './components/ModerationTab';
 import { PostCard } from './components/PostCard';
 import { db, getSettings, updateSettings } from './lib/db';
-import { decodePubkeyInput, formatHandle, shortKey } from './lib/handles';
+import { decodePubkeyInput, formatHandle, getInviteTarget, shortKey } from './lib/handles';
 import {
   assessEventQuarantine,
   assessPubkey,
@@ -503,8 +503,8 @@ export default function App() {
 
   async function handleCopyFollowLink() {
     if (!identity) return;
-    const url = `${window.location.origin}${window.location.pathname}?follow=${identity.npub}`;
-    if (await safeCopy(url)) {
+    const target = getInviteTarget(identity.npub);
+    if (await safeCopy(target)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     }
@@ -1091,10 +1091,7 @@ export default function App() {
               </button>
             </div>
             <div className="mt-4 inline-block rounded-xl bg-white p-3">
-              <QRCodeSVG
-                value={`${window.location.origin}${window.location.pathname}?follow=${identity.npub}`}
-                size={196}
-              />
+              <QRCodeSVG value={getInviteTarget(identity.npub)} size={196} />
             </div>
             <p className="mt-3 break-all font-mono text-[11px] text-zinc-400">{identity.npub}</p>
             <button
@@ -1103,7 +1100,13 @@ export default function App() {
               className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-500 py-2 text-xs font-medium text-zinc-950 hover:bg-sky-400"
             >
               {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? 'Copied Invite Link!' : 'Copy Invite Link'}
+              {copied
+                ? getInviteTarget(identity.npub).startsWith('nostr:')
+                  ? 'Copied Nostr URI!'
+                  : 'Copied Invite Link!'
+                : getInviteTarget(identity.npub).startsWith('nostr:')
+                  ? 'Copy Nostr URI'
+                  : 'Copy Invite Link'}
             </button>
           </div>
         </div>

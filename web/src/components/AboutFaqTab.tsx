@@ -176,7 +176,7 @@ export function AboutFaqTab() {
           restore your account.
         </p>
         <a
-          href="/zirp.html"
+          href="./zirp.html"
           download="zirp.html"
           className="mt-3 inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-sky-500/50 hover:text-sky-300"
         >

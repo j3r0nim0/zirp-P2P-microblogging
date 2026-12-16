@@ -1,15 +1,17 @@
-const CACHE_NAME = 'zirp-p2p-shell-v1';
+const CACHE_NAME = 'zirp-p2p-shell-v2';
+const BASE_PATH = new URL('./', self.location.href).pathname;
 const APP_SHELL = [
-  '/',
-  '/index.html',
-  '/manifest.webmanifest',
-  '/icon.svg',
-  '/icon-192.png',
-  '/icon-512.png',
+  './',
+  './index.html',
+  './manifest.webmanifest',
+  './icon.svg',
+  './icon-192.png',
+  './icon-512.png',
 ];
+const ALLOWLISTED_PATHS = APP_SHELL.map((entry) => new URL(entry, self.location.href).pathname);
 
 function isAllowlistedAsset(pathname) {
-  return APP_SHELL.includes(pathname) || pathname.startsWith('/assets/');
+  return ALLOWLISTED_PATHS.includes(pathname) || pathname.startsWith(`${BASE_PATH}assets/`);
 }
 
 self.addEventListener('install', (event) => {

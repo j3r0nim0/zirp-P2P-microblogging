@@ -22,7 +22,8 @@ import {
   selectPriorityShards,
   shouldAcceptPeer,
 } from '../overlay';
-import { formatHandle, shortKey } from '../handles';
+import { nip19 } from 'nostr-tools';
+import { decodePubkeyInput, formatHandle, getInviteTarget, shortKey } from '../handles';
 import type { NostrEvent } from '../../types/nostr';
 
 function createValidEnvelope(overrides: Partial<NostrEvent> = {}): NostrEvent {
@@ -308,6 +309,43 @@ describe('handles: formatHandle', () => {
   it('falls back to shortKey when display name is blank', () => {
     expect(formatHandle(undefined, pubkey)).toBe(shortKey(pubkey));
     expect(formatHandle('   ', pubkey)).toBe(shortKey(pubkey));
+  });
+
+  it('builds HTTP(S)/IPFS invite URLs and falls back to nostr: URI on file://', () => {
+    const pubkey = 'a1b2c3'.repeat(10) + 'a1b2';
+    const npub = nip19.npubEncode(pubkey);
+
+    expect(
+      getInviteTarget(npub, { protocol: 'https:', origin: 'https://zirp.kabam.io', pathname: '/' })
+    ).toBe(`https://zirp.kabam.io/?follow=${npub}`);
+
+    expect(
+      getInviteTarget(npub, {
+        protocol: 'https:',
+        origin: 'https://ipfs.io',
+        pathname: '/ipfs/bafybeigdyrzt/',
+      })
+    ).toBe(`https://ipfs.io/ipfs/bafybeigdyrzt/?follow=${npub}`);
+
+    expect(
+      getInviteTarget(npub, {
+        protocol: 'file:',
+        origin: 'null',
+        pathname: '/Users/alice/Downloads/zirp.html',
+      })
+    ).toBe(`nostr:${npub}`);
+  });
+
+  it('decodes hex, npub1…, nostr:npub1…, and ?follow= invite URLs', () => {
+    const pubkey = 'f0e1d2'.repeat(10) + 'f0e1';
+    const npub = nip19.npubEncode(pubkey);
+
+    expect(decodePubkeyInput(pubkey.toUpperCase())).toBe(pubkey);
+    expect(decodePubkeyInput(npub)).toBe(pubkey);
+    expect(decodePubkeyInput(`nostr:${npub}`)).toBe(pubkey);
+    expect(decodePubkeyInput(`NOSTR:${npub}`)).toBe(pubkey);
+    expect(decodePubkeyInput(`https://zirp.kabam.io/?follow=${npub}`)).toBe(pubkey);
+    expect(decodePubkeyInput('https://zirp.kabam.io/?foo=bar')).toBeNull();
   });
 });
 
