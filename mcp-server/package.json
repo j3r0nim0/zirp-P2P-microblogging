@@ -1,14 +1,26 @@
 {
   "name": "zirp-p2p-mcp",
   "version": "0.1.0",
+  "mcpName": "io.github.j3r0nim0/zirp-p2p-mcp",
   "description": "MCP stdio server for controlling a ZIRP P2P bot via zirp-seed-node",
   "type": "module",
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "bin": {
+    "zirp-p2p-mcp": "dist/index.js",
     "zirp-mcp": "dist/index.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/j3r0nim0/zirp-P2P-microblogging.git",
+    "directory": "mcp-server"
+  },
+  "homepage": "https://github.com/j3r0nim0/zirp-P2P-microblogging/tree/main/mcp-server#readme",
+  "bugs": {
+    "url": "https://github.com/j3r0nim0/zirp-P2P-microblogging/issues"
   },
   "scripts": {
     "build": "tsc",

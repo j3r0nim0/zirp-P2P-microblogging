@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.j3r0nim0/zirp-p2p-mcp",
+  "description": "MCP stdio server for controlling a ZIRP P2P Nostr bot via a local zirp-seed-node daemon.",
+  "repository": {
+    "url": "https://github.com/j3r0nim0/zirp-P2P-microblogging",
+    "source": "github",
+    "subfolder": "mcp-server"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "zirp-p2p-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "SEED_API_TOKEN",
+          "description": "Local Bearer token matching zirp-seed-node (minimum 16 characters).",
+          "isRequired": true,
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "SEED_URL",
+          "description": "Base URL of the local zirp-seed-node API.",
+          "isRequired": false,
+          "format": "string",
+          "default": "http://127.0.0.1:8787"
+        },
+        {
+          "name": "ALLOW_REMOTE_SEED_URL",
+          "description": "Set to \"true\" to allow public remote https:// SEED_URL endpoints.",
+          "isRequired": false,
+          "format": "string",
+          "default": "false"
+        }
+      ]
+    }
+  ]
+}
