@@ -108,6 +108,22 @@ export function PostCard({
     };
   }, [showReportMenu]);
 
+  const isMe = identity?.pubkey === displayPost.pubkey;
+  const isLocalGuide = displayPost.pubkey === WELCOME_BOT_PUBKEY;
+  const existingSelfRepost = useLiveQuery(
+    () =>
+      identity && !isMe
+        ? db.events
+            .where('repost_of')
+            .equals(displayPost.id)
+            .filter((e) => e.kind === 6 && e.pubkey === identity.pubkey)
+            .first()
+        : undefined,
+    [displayPost.id, identity?.pubkey, isMe],
+    undefined
+  );
+  const hasReposted = reposted || Boolean(existingSelfRepost);
+
   const replies = useLiveQuery(
     async () => {
       const [rawReplies, settings, blacklist, myFollows, twoHop, prefetched] = await Promise.all([
@@ -159,8 +175,6 @@ export function PostCard({
     return null;
   }
 
-  const isMe = identity?.pubkey === displayPost.pubkey;
-  const isLocalGuide = displayPost.pubkey === WELCOME_BOT_PUBKEY;
   const authorLabel = formatHandle(displayProfile?.name, displayPost.pubkey);
   const operatorProfile = trust?.verifiedOperator
     ? profilesMap.get(trust.verifiedOperator)
@@ -183,7 +197,7 @@ export function PostCard({
   }
 
   async function handleRepost() {
-    if (!identity || reposted) return;
+    if (!identity || isMe || hasReposted) return;
     await mesh.publishRepost(displayPost, identity);
     setReposted(true);
   }
@@ -341,16 +355,19 @@ export function PostCard({
             <span>{replies.length}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={handleRepost}
-            className={`flex items-center gap-1 rounded-md px-2 py-1.5 transition ${
-              reposted ? 'text-emerald-400' : 'hover:text-emerald-400'
-            }`}
-          >
-            <Repeat2 className="h-3.5 w-3.5" />
-            <span>{reposted ? 'Reposted' : 'Repost'}</span>
-          </button>
+          {!isMe && identity && (
+            <button
+              type="button"
+              onClick={handleRepost}
+              disabled={hasReposted}
+              className={`flex items-center gap-1 rounded-md px-2 py-1.5 transition ${
+                hasReposted ? 'text-emerald-400' : 'hover:text-emerald-400'
+              }`}
+            >
+              <Repeat2 className="h-3.5 w-3.5" />
+              <span>{hasReposted ? 'Reposted' : 'Repost'}</span>
+            </button>
+          )}
 
           {!isMe && identity && (
             <>

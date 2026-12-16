@@ -13,11 +13,17 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
 
 DEFAULT_HOST = "127.0.0.1:8787"
+CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_err(text: str) -> str:
+    return CTRL_LOG_RE.sub(" ", text or "").strip()[:300]
 
 
 def main() -> None:
@@ -61,7 +67,7 @@ def main() -> None:
         with urllib.request.urlopen(req, timeout=10) as resp:
             res = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        body = err.read().decode("utf-8", errors="replace")
+        body = sanitize_err(err.read().decode("utf-8", errors="replace"))
         sys.stderr.write(f"HTTP {err.code}: {body}\n")
         sys.exit(1)
     except urllib.error.URLError as err:
