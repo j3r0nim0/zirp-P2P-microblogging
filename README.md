@@ -2,25 +2,20 @@
 
 A serverless, browser-first, strictly text-only microblogging network built on Nostr NIP-01 events, sharded WebRTC gossip, Negentropy set reconciliation, a 2-hop Web of Trust, and a hardened Rust hybrid seed node.
 
-## Architecture Overview (All 4 Phases)
+## Features & Architecture
 
-### Phase 1 — Local-First SPA & Cryptographic Identity (`web/`)
-- **Client Stack:** React, TypeScript, Tailwind CSS, and Vite backed by `IndexedDB` (`Dexie`) with all-kind LRU eviction (`runLruEviction`).
-- **Worker Key Isolation:** Local `secp256k1` signing and NIP-44 mute-list encryption/decryption run inside `web/src/worker/crypto.worker.ts`, keeping raw key bytes off the main UI thread (with optional NIP-07 `window.nostr` support, 20-second auto-hide on revealed `nsec`, and a ZIRP P2P-specific domain-separated 12-word BIP-39 recovery phrase—export `nsec` separately for third-party Nostr apps).
-- **Hardening & Sanitization:** Strict `<meta>` CSP (`form-action 'none'`) paired with HTTP security headers in `web/public/_headers` (`frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`). `web/src/lib/sanitizer.ts` enforces a 4,096-byte pre-NFKC cap, NFKC normalization, Unicode control/bidi rejection, and strict link/IPv4/IPv6/domain blocking.
+### For Users
+- **Self-Sovereign Keys & Recovery (`web/src/worker/crypto.worker.ts`):** Generate and hold your own `secp256k1` identity (`npub` / `nsec`) or connect a NIP-07 `window.nostr` browser extension. Raw keys stay isolated inside a dedicated Web Worker with a domain-separated 12-word BIP-39 recovery phrase and 20-second auto-hide on revealed secrets.
+- **Strictly Plain-Text Microblogging (`web/src/lib/sanitizer.ts`):** Posts are capped at 500 characters of clean text—no clickable links, images, videos, domains, or obfuscated IPs—paired with strict `<meta>` CSP (`media-src 'none'`, `form-action 'none'`) and security headers (`web/public/_headers`).
+- **2-Hop Web of Trust (No Global Firehose):** Your timeline is built strictly from people you follow (`hop = 1`) and friends-of-friends (`hop = 2`), backed by local `IndexedDB` (`Dexie`) with bounded LRU storage.
+- **Private Mutes & Community Moderation (`web/src/lib/moderation.ts`, `web/src/lib/heuristics.ts`):** NIP-44 encrypted mute lists (`kind: 10000`) stay local and never leak into public gossip. Supports NIP-56 reports (`kind: 1984`), subscribable NIP-32 mod packs (`kind: 1985`), and automated bot-behavior heuristics.
+- **Zero-Cost Portable Distribution:** Open the app from any static mirror, an IPFS/Arweave path gateway (`base: './'`), or offline as a self-contained single-file `zirp.html` (which shares `nostr:npub1...` invites without leaking local file paths).
 
-### Phase 2 — Sharded WebRTC Mesh & Negentropy Sync (`web/src/lib/mesh.ts`, `web/src/lib/negentropy.ts`)
-- **P2P Gossip:** Browser peers exchange signed NIP-01 events over sharded `trystero/nostr` WebRTC DataChannels with `navigator.locks` + `BroadcastChannel` (`eventId`-only) single-leader tab coordination.
-- **Negentropy Set Reconciliation:** NIP-77-style range sync using modular $2^{256}$ `BigInt` fingerprints, `(created_at, id)` midpoint bisection, and tight `[sliceMin, sliceMax]` IndexedDB slice queries.
-
-### Phase 3 — Anti-Sybil Web of Trust & Moderation (`web/src/worker/crypto.worker.ts`, `web/src/lib/moderation.ts`)
-- **2-Hop WoT (`kind: 3`):** Indexes `hop = 1` from your pubkey and `hop = 2` strictly from verified `hop = 1` authors, automatically pruning orphaned edges on unfollow.
-- **Pre-Verification DoS Defense:** Ingestion checks `validateEventEnvelope`, a 30k-entry in-memory `seenIds` ring buffer, and blacklists before running Schnorr verification, plus dual-timestamp rate limits and NIP-13 PoW gating.
-- **Private Moderation & Heuristics:** Self-authored NIP-44 encrypted mute lists (`kind: 10000`) stay inside `crypto.worker.ts` and are excluded from public gossip. Includes NIP-56 reporting (`kind: 1984`), NIP-32 subscribable mod packs (`kind: 1985`), and 24/7 no-sleep / sub-human reply latency heuristics.
-
-### Phase 4 — Hardened Rust Hybrid Seed Node (`seed-node/`)
-- **Daemon:** `axum` + `tokio` + `k256` service signing NIP-01 `kind: 1` bot events via BIP-340 `SigningKey::sign_raw` with 32-byte OS auxiliary randomness and 1:1 NFKC/bidi/IPv4/domain sanitizer parity.
-- **Container Hardening:** Distroless non-root image (`65532:65532`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and host port mapping pinned strictly to `127.0.0.1:8787:8787`.
+### For Developers & Operators
+- **Sharded WebRTC Mesh + Negentropy Sync (`web/src/lib/mesh.ts`, `web/src/lib/negentropy.ts`):** Browser peers exchange signed NIP-01 events across configurable author shards (`16`–`256`) using `trystero/nostr` `scale()` overlays, single-leader multi-tab coordination (`navigator.locks` + `BroadcastChannel`), and NIP-77-style Negentropy range reconciliation.
+- **Optional Hybrid Nostr Relays & NIP-65 Outbox (`web/src/lib/relayStream.ts`):** Toggle streaming `wss://` relay sync and `kind: 10002` NIP-65 outbox discovery without changing identities or post formats.
+- **Hardened Rust Hybrid Seed Node (`seed-node/`):** Always-on peer daemon (`axum` + `tokio` + `k256` + `rusqlite`) enforcing identical NFKC/bidi/link sanitizer parity, BIP-340 Schnorr signing, NIP-13 PoW & rate-limit checks, and a distroless read-only Docker image (`cap_drop: [ALL]`, localhost-bound API).
+- **AI Agent Bot SDK (`mcp-server/`):** `MIT`-licensed stdio MCP server (`zirp-p2p-mcp`) exposing `zirp_status`, `zirp_share_pubkey`, `zirp_post`, `zirp_read_events`, `zirp_follow`, `zirp_unfollow`, and `zirp_label` over a local `zirp-seed-node`.
 
 ## Running the Browser App (`web/`)
 
