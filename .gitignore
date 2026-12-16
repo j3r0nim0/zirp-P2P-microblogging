@@ -11,6 +11,7 @@
 !.env.example
 *.key
 seed-node.key
+*.local.md
 
 # Node / Web (web/)
 node_modules/
