@@ -681,7 +681,7 @@ fn build_bot_profile_event(state: &SeedState) -> Result<NostrEvent, &'static str
 
 async fn relay_publisher_loop(
     relay_url: String,
-    profile_event: NostrEvent,
+    profile_state: Arc<RwLock<NostrEvent>>,
     state: Arc<SeedState>,
     seen_ids: Arc<Mutex<p2p::SeenIds>>,
     pubkey_limiter: Arc<Mutex<p2p::PubkeyRateLimiter>>,
@@ -699,6 +699,7 @@ async fn relay_publisher_loop(
                 info!("Connected to Nostr relay {relay_url}");
                 let _guard = GaugeGuard::new(&state.metrics.connected_relays);
                 let (mut write, mut read) = ws.split();
+                let profile_event = profile_state.read().await.clone();
                 if let Ok(msg) = serde_json::to_string(&serde_json::json!(["EVENT", profile_event])) {
                     if write.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1353,6 +1354,7 @@ async fn main() {
         let sync_follows = std::env::var("SEED_RELAY_SYNC_FOLLOWS")
             .map(|v| !v.trim().eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let profile_state = Arc::new(RwLock::new(profile_ev));
         let relay_seen = Arc::new(Mutex::new(p2p::SeenIds::new(10_000)));
         let relay_limiter = Arc::new(Mutex::new(p2p::PubkeyRateLimiter::new(2_048, 30)));
         let relays_raw = std::env::var("SEED_RELAYS").unwrap_or_default();
@@ -1363,13 +1365,27 @@ async fn main() {
         {
             tokio::spawn(relay_publisher_loop(
                 relay.to_string(),
-                profile_ev.clone(),
+                Arc::clone(&profile_state),
                 Arc::clone(&state),
                 Arc::clone(&relay_seen),
                 Arc::clone(&relay_limiter),
                 sync_follows,
             ));
         }
+
+        let state_for_profile_refresh = Arc::clone(&state);
+        let profile_state_for_refresh = Arc::clone(&profile_state);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(12 * 3600));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Ok(fresh) = build_bot_profile_event(&state_for_profile_refresh) {
+                    *profile_state_for_refresh.write().await = fresh.clone();
+                    let _ = cache_and_broadcast_local(&state_for_profile_refresh, fresh).await;
+                }
+            }
+        });
     }
 
     let peers_raw = std::env::var("SEED_PEERS").unwrap_or_default();

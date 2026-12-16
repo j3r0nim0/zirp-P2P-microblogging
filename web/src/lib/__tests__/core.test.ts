@@ -435,7 +435,8 @@ describe('hybrid relay sync: settings & buildRelaySyncFilters', () => {
       followedPubkeys: ['b'.repeat(64)],
     });
 
-    expect(filters).toHaveLength(2);
+    // Bot directory kind:0 + bot posts kind:1 + mod-pack kind:1985
+    expect(filters).toHaveLength(3);
     expect(filters.some((f) => Array.isArray(f.kinds) && f.kinds.includes(6))).toBe(false);
   });
 
