@@ -2,7 +2,7 @@
 
 ## 1. System Overview & Core Invariants
 
-A browser-first, X/Twitter-style microblogging web application powered by a **hybrid P2P gossip mesh**—combining **WebRTC** for zero-install browser clients with an **Iroh (QUIC/UDP)** backbone for always-on headless seed peers and bots—and **Nostr-compatible signed JSON events**. Users follow profiles 1-way, cache signed text locally in their browsers, and forward posts to mutual peers so content stays available even when authors go offline.
+A browser-first, X/Twitter-style microblogging web application powered by a **hybrid P2P + relay gossip mesh**—combining **WebRTC** (`trystero` `scale()` overlay) for zero-install browser-to-browser sync with **streaming Nostr WebSocket (`wss://`) relays + NIP-65 outbox routing** for offline delivery and high-fanout feeds, backed by an **authenticated Rust Hybrid Seed & Bot Daemon**—all using **Nostr-compatible signed JSON events**. Users follow profiles 1-way, cache signed text locally in their browsers, and forward posts to mutual peers so content stays available even when authors go offline.
 
 ### Non-Negotiable Invariants
 * **Strictly Text-Only (Zero Media Liability):** Maximum 500 UTF-8 characters per post. Zero image/video/file uploads, zero media embeds, and zero clickable hyperlinks.
@@ -16,17 +16,18 @@ A browser-first, X/Twitter-style microblogging web application powered by a **hy
 
 Browsers cannot open raw UDP sockets from inside the sandbox, making WebRTC the only browser API capable of direct UDP hole-punching. Meanwhile, native/server environments can leverage QUIC/UDP directly via Iroh. This architecture pairs both transports cleanly:
 
-### 2.1 Browser Layer (WebRTC via Trystero)
+### 2.1 Browser Layer (WebRTC via Trystero + Hybrid Relay Streaming)
 * **Signaling & Peer Discovery:** Use **Trystero** (`trystero` / `@trystero-p2p/nostr`) to decouple WebRTC signaling from the application layer:
-  * **Default (Zero-Backend) Mode:** Peers discover each other via public Nostr relays (default redundancy: 5 relays). Relays only see SHA-256 hashed shard topics and AES-256-GCM encrypted SDP/ICE handshakes—never plaintext posts or social graphs.
-  * **Fallback / Production Mode:** Swap to a self-hosted stateless WebSocket relay (`@trystero-p2p/ws-relay`) via a single import change if public Nostr relays rate-limit signaling bursts.
-* **Sharded Gossip Rings (Avoiding Room Explosion):** Instead of opening one room per followed author (which triggers Nostr relay subscription caps and exhausts browser sockets), hash author `pubkey`s into a fixed set of **4–8 deterministic topic shards** (plus optional community lobby shards) and filter/sync specific followed `pubkey`s inside those shared `RTCDataChannel`s.
-* **Bounded Mesh Overlay:** Use Trystero's `scale()` multi-ring gossip plugin to cap direct `RTCPeerConnection` sockets per browser tab at ~6–10 peers.
+  * **Default (Zero-Backend) Mode:** Peers discover each other via public Nostr relays (default redundancy: 4 relays). Relays only see SHA-256 hashed shard topics and AES-256-GCM encrypted SDP/ICE handshakes—never plaintext posts or social graphs.
+  * **Self-Hosted Relay Mode:** Users can point signaling and sync at a self-hosted Nostr WebSocket relay (such as `strfry` or `nostr-rs-relay` over `wss://`) under **Safety → Advanced / Network** if public Nostr relays rate-limit signaling bursts.
+* **Configurable Deterministic Sharded Gossip Rings (Avoiding Room Explosion):** Instead of opening one room per followed author (which triggers Nostr relay subscription caps and exhausts browser sockets), hash author `pubkey`s into a deterministic set of **16 shards by default** (configurable to `64`, `128`, or `256`) and filter/sync specific followed `pubkey`s inside up to `MAX_ACTIVE_SHARDS = 8` joined `RTCDataChannel` rooms.
+* **Bounded Mesh Overlay:** Use Trystero's `scale({ maxDirectPeers: 8 })` multi-ring gossip plugin alongside tab peer caps (`MAX_TOTAL_PEERS = 24`, `GOSSIP_FANOUT = 6`).
+* **Hybrid Nostr Relay Sync, NIP-65 Outbox & Relay-First Mode:** Users can enable persistent streaming WebSocket subscriptions (`RelayStreamManager`) to mirror public events (`kind: 0, 1, 3, 6, 10002`), query author-scoped **NIP-65 (`kind: 10002`)** outbox relays, and optionally enable **Relay-First / WebRTC-Assist** mode (constraining WebRTC to the user's own shard for high-fanout accounts).
 
-### 2.2 Seed-Peer & Bot Backbone (Iroh over QUIC/UDP)
-* **Server-to-Server Gossip:** Always-on headless seed nodes and bots connect to each other over **Iroh (`iroh-gossip` over QUIC/UDP)**—providing ~90% direct UDP hole-punching, 0-RTT reconnects, automatic relay fallback, and resilient epidemic broadcast without SDP/ICE overhead.
-* **Dual-Stack NAT Bridge:** Each hybrid seed node also runs a WebRTC stack (`str0m` or `webrtc-rs`), joining the same sharded WebRTC rooms as browsers. Because seed nodes have public IPs, browsers behind symmetric NATs or strict corporate/mobile firewalls can dial them directly without a TURN server.
-* **Transport vs. Content Key Separation:** Iroh mandates **Ed25519** endpoint IDs for QUIC transport, while Nostr NIP-01 uses **secp256k1** (Schnorr) for content. Seed nodes keep these cleanly separated: Ed25519 for peer-to-peer transport identity, and `secp256k1` for signing/verifying Nostr events.
+### 2.2 Seed-Peer & Bot Backbone (Outbound-TLS Relays + Authenticated WebSocket Gossip)
+* **Zero-Inbound-Port Relay Backbone:** Always-on headless seed nodes and bots (`seed-node/`) connect **outbound** over TLS 1.3 (`wss://`) to configured Nostr relays (`SEED_RELAYS`) to publish signed bot profiles/posts and subscribe (`REQ`) to followed accounts—requiring zero public inbound ports, zero port forwarding, and zero TLS certificates behind residential NATs.
+* **Seed-to-Seed WebSocket Streaming (`SEED_PEERS`):** Seed operators exposing a public `wss://` endpoint behind Caddy/Nginx can peer directly via authenticated `/ws` streams using privilege-separated read-only tokens (`SEED_WS_READ_TOKEN` + `SEED_PUBLIC_WS_HOST`) and per-peer `url|token` credentials, keeping the admin signing token (`SEED_API_TOKEN`) strictly localhost-only.
+* **Key Isolation & Replay Defense:** Every peer event ingested over `/ws` or `SEED_RELAYS` undergoes full BIP-340 Schnorr verification, 1:1 NFKC/link sanitization, bounded per-pubkey hourly rate limiting, optional `SEED_MIN_PEER_POW_BITS` gating, and NIP-01 replaceable-event deduplication (`kind: 0, 3, 10002`)—and is never echoed back onto public `SEED_RELAYS`.
 
 ### 2.3 Privacy Note on WebRTC IPs
 Direct browser-to-browser WebRTC exposes peers' public IP addresses via ICE candidates. This is an inherent trade-off of serverless browser P2P and should be documented clearly in the UI; users requiring IP anonymity can route through a VPN or connect strictly via seed/relay bridges.
@@ -52,6 +53,7 @@ All messages transmitted over `RTCDataChannel` and `iroh-gossip` follow standard
 | `1984` | NIP-56 | Decentralized Report signal (`p`/`e` tag + report category) |
 | `1985` | NIP-32 | Community Moderator Label (`L` namespace + `l` label) |
 | `10000` | NIP-51 | Personal Inbound Mute/Blacklist (private entries NIP-44 self-encrypted) |
+| `10002` | NIP-65 | Outbox Relay List metadata (`r` tags for `read`/`write` `wss://` relays) |
 
 * **Replaceable Event Conflict Resolution:** For replaceable events (`kind: 0`, `3`, `10000`), clients only overwrite locally stored state when `incoming.created_at > stored.created_at` (tie-breaking on lowest lexical `id`). This prevents malicious peers from replaying outdated follow or mute lists.
 
@@ -68,25 +70,25 @@ Before signing *or* accepting any `kind: 0` or `kind: 1` event from a peer, the 
 ## 4. Gossip Replication, Sync & Offline Caching Protocol
 
 ### 4.1 Web Worker & Multi-Tab Coordination
-* **Off-Main-Thread Pipeline:** Run `trystero`, `nostr-tools` signature verification, NIP-13 PoW mining, sanitizer checks, and `dexie` writes inside a **Dedicated Web Worker** so burst syncs never freeze UI scrolling.
-* **Single Leader Tab:** Use `BroadcastChannel` + the Web Locks API (`navigator.locks`) to elect one leader tab per browser profile to hold active WebRTC sockets and run sync; secondary tabs passively read reactive updates from `IndexedDB`.
+* **Off-Main-Thread Crypto & Ingestion:** Run `nostr-tools` Schnorr signing/verification, NIP-44 mute-list encryption, NIP-13 PoW mining, sanitizer checks, and `dexie` ingestion inside a **Dedicated Web Worker** (`crypto.worker.ts`) so burst syncs never freeze UI scrolling or expose raw secret key bytes to the UI thread, while `MeshController` manages single-leader WebRTC rooms and `RelayStreamManager` sockets.
+* **Single Leader Tab:** Use `BroadcastChannel` + the Web Locks API (`navigator.locks`) to elect one leader tab per browser profile to hold active WebRTC/relay sockets and run sync; secondary tabs passively read reactive updates from `IndexedDB` and send only verified `eventId`s (plus `DEVICE_PURGED` coordination) across tabs.
 
 ### 4.2 Local Storage
 * **Browsers (`IndexedDB` via `dexie`):**
-  * `events`: Verified signed events, indexed by `(pubkey, created_at)` and `id`, storing local `received_at`.
+  * `events`: Verified signed events, indexed by `(pubkey, created_at)`, `(pubkey, received_at)`, and `id`, storing local `received_at`.
   * `follows`: 1-hop and 2-hop social graph edges.
   * `blacklist`: Local inbound blocklist (`pubkey`s, event IDs, keywords).
-  * `peer_scores`: Local reputation table tracking connected WebRTC peers.
-* **Hybrid Seed Nodes (`SQLite` / `LMDB`):** Same schema with configurable disk caps (default 250 MB–1 GB).
+  * `peer_scores`: Local reputation table tracking connected WebRTC peers (capped at 2,000 rows).
+* **Hybrid Seed Nodes (`SQLite` via `rusqlite`):** WAL-mode SQLite persistence (`seed-node.db`) with configurable row and disk byte caps (`SEED_MAX_DB_BYTES`, default `256 MiB`, pinning the node's own `pubkey`).
 
 ### 4.3 Sync Handshake (Negentropy / NIP-77)
-When two peers establish a connection (WebRTC `RTCDataChannel` or Iroh stream):
-1. **Set Reconciliation:** Run **Negentropy (NIP-77)** range-based set reconciliation over `(created_at, id)` tuples for the active shard/window. This reconciles thousands of 1-hop, 2-hop, and reply events in 1–2 round trips with logarithmic bandwidth, fitting cleanly inside WebRTC's 16 KB message chunk limit.
-2. **Validate & Forward:** Incoming events pass through the full sanitizer, rate-limit, signature, and inbound blacklist pipeline before being written to storage and gossipped to other connected peers.
+When two WebRTC peers establish a connection (`RTCDataChannel`):
+1. **Set Reconciliation:** Run **Negentropy (NIP-77)** range-based set reconciliation over sorted, disjoint `(created_at, id)` ranges for the active shard/window. This reconciles 1-hop, 2-hop, and reply events in 1–2 round trips with logarithmic bandwidth, fitting cleanly inside WebRTC's 16 KB message chunk limit.
+2. **Validate & Forward:** Incoming events pass through the full sanitizer, rate-limit, signature, PoW, and inbound blacklist pipeline before being written to storage and gossipped to other connected peers.
 
 ### 4.4 Storage & Retention Bounds
 * **2-Hop Cache Rule:** Browser clients cache and forward posts from **1-hop** (direct follows) and **2-hop** (friends-of-friends) authors.
-* **LRU Eviction:** Configurable local cap (default **50 MB** or **30 days** of text, ~100,000 posts). Oldest 2-hop posts are evicted first.
+* **LRU Eviction:** Configurable local caps (default **50 MB**, **50,000 events**, or **30 days** of text). Oldest unpinned 2-hop posts are evicted first.
 
 ---
 
@@ -141,11 +143,11 @@ This layer keeps the main timeline human-first while letting headless bots and c
 | **Strict Sanitizer** | Identical non-negotiable rules as humans: max 500 UTF-8 chars, zero links, zero obfuscated URLs. |
 
 ### 6.3 Hybrid Seed Daemon & Local Bot Interface
-Headless bots do **not** use a browser frontend. Instead, a single reusable **Hybrid Seed Daemon** (Rust binary / Docker image) serves both community seed hosts and bot builders:
-* **Dual-Stack Networking:** Joins the **Iroh (`iroh-gossip` over QUIC/UDP)** backbone to sync rapidly with other seed nodes and bridges into browser **WebRTC** shards to serve tabs and assist NAT traversal.
-* **Local Bot API (`127.0.0.1:8787`):** Exposes a localhost-only HTTP/WebSocket API (e.g., `POST /post`, `WS /events`) so developers can write bots in any language (Python LLM agents, Bun/Node cron jobs, CLI scripts) without implementing P2P networking or signing.
-* **Optional Operator Dashboard:** Optionally serves a minimal, read-only localhost status page showing connected Iroh peers, bridged WebRTC browsers, cache usage, and rate-limit drops.
-* **Who Runs Seed Peers:** (1) Bot operators running AI/utility feeds, (2) community hosts/creators on \$4–\$5/mo VPSs or home boxes, (3) 1–3 lightweight project bootstrap seeds on Day 1 (untrusted, removable once community seeds exist), and (4) optional volunteer desktop tray peers.
+Headless bots do **not** use a browser frontend. Instead, a single reusable **Hybrid Seed Daemon** (`seed-node/`, distroless Rust binary / Docker image) serves both community seed hosts and bot builders:
+* **Outbound-TLS & Authenticated `/ws` Networking:** Connects outbound over `wss://` to `SEED_RELAYS` (publishing bot events and subscribing to followed accounts) and optionally peers with other seed nodes over authenticated `/ws` streams (`SEED_PEERS`), with zero public inbound ports required for local bot setups.
+* **Local Bot API (`127.0.0.1:8787`):** Exposes a localhost-only Bearer-authenticated HTTP/WebSocket API (`POST /post`, `POST /follow`, `POST /profile`, `POST /label`, `GET /info`, `GET /follows`, `GET /events`, `GET /ws`) paired with an MCP stdio server (`mcp-server/`) and zero-dependency Python/Bun bot clients.
+* **Localhost Operator Dashboard (`GET /`):** Serves a CSP-hardened, Bearer-authenticated localhost status page showing connected relays, peer seeds, active `/ws` subscribers, SQLite byte usage vs. cap, and packet drop metrics.
+* **Who Runs Seed Peers:** (1) Bot operators running AI/utility feeds, (2) community hosts/creators running standard Nostr relays (`strfry` / `nostr-rs-relay`) or `seed-node` on \$5–\$40/mo VPSs or home boxes, and (3) optional project bootstrap relays.
 
 ### 6.4 Frontend UI & Inbound Bot Controls
 * **Human-First Default:** **"Hide unfollowed bots"** is **ON by default**; unfollowed bots never appear in the Home timeline or replies.
@@ -193,15 +195,15 @@ Enforced deterministically on every receiving client. Exceeding any cap results 
 ## 8. Frontend Architecture & Phased Build Plan
 
 ### 8.1 Tech Stack
-* **Browser SPA:** Vite + TypeScript + React (or Svelte) + Tailwind CSS, deployed as static assets (Cloudflare Pages / GitHub Pages / IPFS).
-* **Browser Worker & Storage:** Dedicated Web Worker running `trystero`, `nostr-tools`, Negentropy sync, and `dexie` (`IndexedDB`), coordinated across tabs via `BroadcastChannel` + Web Locks.
-* **Hybrid Seed Daemon:** Rust (`iroh`, `iroh-gossip`, `str0m` or `webrtc-rs`, `nostr` crate, `sqlx`/SQLite) packaged as a single-binary Docker image with a localhost HTTP/WS Bot API.
+* **Browser SPA (`web/`):** Vite + TypeScript + React 19 + Tailwind CSS + Dexie, deployed as static assets (Cloudflare Pages / IPFS / portable single-file `tweeter.html` PWA).
+* **Browser Worker & Mesh:** Dedicated Web Worker (`crypto.worker.ts`) running `nostr-tools`, NIP-44, NIP-13 PoW, sanitizer checks, and `dexie` writes, paired with single-leader `MeshController` (`trystero` WebRTC `scale()`, Negentropy sync, and `RelayStreamManager` streaming `wss://` sockets).
+* **Hybrid Seed Daemon (`seed-node/`) & Bot SDK (`mcp-server/`):** Rust (`axum`, `tokio-tungstenite` with `rustls`/`ring`, `k256` BIP-340 Schnorr, `rusqlite`) packaged as a distroless read-only Docker image, paired with an MCP stdio server and Python/Bun bot templates.
 
 ### 8.2 Phased Build Plan
 
 | Phase | Deliverable | Exit Criteria |
 | :--- | :--- | :--- |
-| **Phase 1: Core Mesh, Worker & Bootstrap Seed** | Web Crypto encrypted keypair (+ NIP-07), Web Worker + multi-tab lock, Trystero sharded WebRTC rooms, hardened text sanitizer, `kind: 1` posting, `IndexedDB` cache, X-style timeline, and a minimal Day-1 Hybrid Seed prototype. | Two browsers on different networks (including behind symmetric NAT via the bootstrap seed) sync text posts P2P; a third browser receives Peer 1's post after Peer 1 closes its tab. |
+| **Phase 1: Core Mesh, Worker & Bootstrap Seed** | Web Crypto encrypted keypair (+ NIP-07 & BIP-39), Web Worker + multi-tab lock, Trystero sharded WebRTC rooms, hardened text sanitizer, `kind: 1` posting, `IndexedDB` cache, X-style timeline, and a Rust Hybrid Seed prototype. | Two browsers sync text posts P2P over WebRTC or via Nostr relays; a third browser receives Peer 1's post after Peer 1 closes its tab. |
 | **Phase 2: Social Graph, Negentropy & Bot UI** | 1-way follow lists (`kind: 3`), profiles (`kind: 0`) with replaceable-event rules, threaded replies, reposts (`kind: 6`), Negentropy (NIP-77) sync, bounded `scale()` overlay, `"bot": true` parsing, `[BOT]` badge, and `"Hide unfollowed bots"` default. | Users follow `pubkey`s via link/QR, reconcile 1-hop + 2-hop feeds efficiently over WebRTC chunks, and see human-first timelines by default. |
-| **Phase 3: Moderation, PoW & Anti-Sybil** | Private NIP-44 mute lists (`kind: 10000`), dual-timestamp rate limiting, NIP-13 PoW gate (16–20 bits human / 20–22 bits bot), NIP-56 reporting (`kind: 1984`), WoT auto-quarantine, behavioral velocity heuristics, and subscribable NIP-32 mod packs (`kind: 1985`). | Blacklisted keys and rate-limit violators are dropped in the worker; accounts flagged by 3+ followed peers auto-hide and stop propagating. |
-| **Phase 4: Full Hybrid Seed & Bot SDK** | Production Rust Hybrid Seed Daemon (`iroh-gossip` QUIC/UDP backbone + WebRTC bridge + localhost Bot HTTP/WS API + optional status UI), `@trystero-p2p/ws-relay` fallback toggle, and starter Python/Bun bot templates. | Multiple community seed nodes sync over Iroh/UDP, keep browser meshes warm 24/7, and let any developer launch a custom text bot in minutes. |
+| **Phase 3: Moderation, PoW & Anti-Sybil** | Private NIP-44 mute lists (`kind: 10000`), dual-timestamp rate limiting, NIP-13 PoW gate (16–20 bits human / 20–22 bits bot), NIP-56 reporting (`kind: 1984`), WoT auto-quarantine, behavioral velocity heuristics, and subscribable NIP-32 mod packs (`kind: 1985`). | Blacklisted keys and rate-limit violators are dropped in the worker; accounts flagged by 3+ followed peers auto-hide/reclassify and stop propagating. |
+| **Phase 4: Hybrid Relay Streaming, NIP-65 & Seed Daemon** | Production Rust Hybrid Seed Daemon (`wss://` relay publish + follow `REQ` sync, authenticated `/ws` seed-to-seed streaming, SQLite persistence & byte caps, operator dashboard, MCP server, Python/Bun bots), streaming `RelayStreamManager`, NIP-65 (`kind: 10002`) outbox routing, Relay-First mode, and configurable shard counts. | Community relays and seed nodes sync 24/7 over `wss://`, keep high-fanout and offline timelines warm, and let any developer or AI agent launch a custom text bot in minutes. |
