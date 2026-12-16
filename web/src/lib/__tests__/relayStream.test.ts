@@ -70,13 +70,17 @@ describe('relayStream: parseNip65Relays & buildNip65EventTemplate', () => {
     expect(parsed.read).toEqual(['wss://relay.damus.io', 'wss://nos.lol']);
     expect(parsed.write).toEqual(['wss://relay.damus.io', 'wss://relay.primal.net']);
 
-    // IPv4-mapped IPv6, CGNAT, 0.0.0.0/8, and trailing-dot localhost must all be rejected
+    // IPv4-mapped/compatible IPv6, NAT64, 6to4, CGNAT, 0.0.0.0/8, trailing-dot localhost & canonicalization
     expect(isValidWssUrl('wss://[::ffff:127.0.0.1]:8787')).toBeNull();
     expect(isValidWssUrl('wss://[::ffff:169.254.169.254]/ws')).toBeNull();
+    expect(isValidWssUrl('wss://[::127.0.0.1]/')).toBeNull();
+    expect(isValidWssUrl('wss://[64:ff9b::127.0.0.1]/')).toBeNull();
+    expect(isValidWssUrl('wss://[2002:7f00:1::]/')).toBeNull();
     expect(isValidWssUrl('wss://100.64.0.1/ws')).toBeNull();
     expect(isValidWssUrl('wss://100.100.100.100/ws')).toBeNull();
     expect(isValidWssUrl('wss://0.1.2.3/ws')).toBeNull();
     expect(isValidWssUrl('wss://localhost.:8787')).toBeNull();
+    expect(isValidWssUrl('wss://Relay.Damus.IO:443/')).toBe('wss://relay.damus.io');
   });
 
   it('returns empty lists for non-10002 events', () => {

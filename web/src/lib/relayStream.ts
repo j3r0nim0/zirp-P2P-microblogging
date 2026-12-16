@@ -30,6 +30,8 @@ const TEXT_ENCODER = new TextEncoder();
 function isPrivateOrLocalHost(rawHost: string): boolean {
   const host = rawHost.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
   if (
+    !host ||
+    host.includes('%') ||
     host === 'localhost' ||
     host === '0.0.0.0' ||
     host === '::1' ||
@@ -55,10 +57,14 @@ function isPrivateOrLocalHost(rawHost: string): boolean {
     if (second >= 16 && second <= 31) return true;
   }
   if (
+    host.startsWith('::') ||
     /^(?:fc|fd)[0-9a-f]{2}:/i.test(host) ||
     /^fe80:/i.test(host) ||
-    /^::ffff:/i.test(host) ||
+    /^64:ff9b:/i.test(host) ||
+    /^2002:/i.test(host) ||
+    /^2001:(?:0{0,4}|db8):/i.test(host) ||
     /^(?:0{1,4}:){5}ffff:/i.test(host) ||
+    /^(?:0{1,4}:){6}[0-9a-f]{1,4}:[0-9a-f]{1,4}$/i.test(host) ||
     /^(?:0{1,4}:){7}0{0,3}[01]$/i.test(host)
   ) {
     return true;
@@ -67,7 +73,7 @@ function isPrivateOrLocalHost(rawHost: string): boolean {
 }
 
 /**
- * Validates and normalizes a public WebSocket relay URL (`wss://` only, no credentials or private/local hosts).
+ * Validates and canonicalizes a public WebSocket relay URL (`wss://` only, no credentials or private/local hosts).
  */
 export function isValidWssUrl(raw: string): string | null {
   if (typeof raw !== 'string') return null;
@@ -78,7 +84,9 @@ export function isValidWssUrl(raw: string): string | null {
     if (parsed.protocol !== 'wss:' || !parsed.hostname) return null;
     if (parsed.username || parsed.password) return null;
     if (isPrivateOrLocalHost(parsed.hostname)) return null;
-    return trimmed.replace(/^wss:\/\//i, 'wss://');
+    const portPart = parsed.port && parsed.port !== '443' ? `:${parsed.port}` : '';
+    const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    return `wss://${parsed.hostname}${portPart}${cleanPath}${parsed.search}${parsed.hash}`;
   } catch {
     return null;
   }

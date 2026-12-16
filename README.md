@@ -88,6 +88,8 @@ npm run deploy:cf
 
 For Git-connected Cloudflare Pages builds, set **Root directory** to `web`, **Build command** to `npm run build`, and **Build output directory** to `dist`.
 
+> **Origin Isolation Security Note:** Because browser `IndexedDB` and WebCrypto key handles are scoped per origin (`scheme://host`), serve production mirrors from a dedicated custom domain or subdomain (e.g. Cloudflare Pages with `_headers` HTTP security headers) rather than sharing a multi-repository `<user>.github.io` origin with untrusted sibling pages.
+
 ## Seed Node Local API & Example Bot Script
 
 ```bash

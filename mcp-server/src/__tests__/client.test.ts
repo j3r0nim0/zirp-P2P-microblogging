@@ -17,6 +17,9 @@ describe('validateSeedUrl', () => {
     expect(() => validateSeedUrl('https://user:pass@127.0.0.1:8787')).toThrow();
     expect(() => validateSeedUrl('https://seed.example.com/?x=1')).toThrow();
     expect(() => validateSeedUrl('https://seed.example.com/#frag')).toThrow();
+    expect(() => validateSeedUrl('https://169.254.169.254/', true)).toThrow();
+    expect(() => validateSeedUrl('https://10.0.0.5:8787/', true)).toThrow();
+    expect(() => validateSeedUrl('https://[::ffff:127.0.0.1]:8787/', true)).toThrow();
     expect(() => validateSeedUrl('')).toThrow();
   });
 });

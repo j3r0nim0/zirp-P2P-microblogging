@@ -76,6 +76,11 @@ describe('sanitizer: sanitizePostText', () => {
     expect(sanitizePostText('Go to evil。com').ok).toBe(false);
     expect(sanitizePostText('Ping [2606:4700:4700::1111] now').ok).toBe(false);
     expect(sanitizePostText('Ping 2001:db8::1 now').ok).toBe(false);
+    expect(sanitizePostText('Ping 2001:db8:: now').ok).toBe(false);
+    expect(sanitizePostText('Join tg://resolve?domain=scam').ok).toBe(false);
+    expect(sanitizePostText('Send bitcoin:bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh').ok).toBe(false);
+    expect(sanitizePostText('Text sms:+15551234567 now').ok).toBe(false);
+    expect(sanitizePostText('nostr: pure text mesh').ok).toBe(true);
     expect(sanitizePostText('tab\thidden').ok).toBe(false);
     expect(sanitizePostText('math\u{2061}hidden').ok).toBe(false);
   });

@@ -34,9 +34,53 @@ export interface SeedNodeClientOptions {
   fetchFn?: typeof fetch;
 }
 
+function isPrivateOrReservedHost(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (
+    !host ||
+    host.includes('%') ||
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (
+    /^0\./.test(host) ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
+  ) {
+    return true;
+  }
+  const m172 = /^172\.(\d{1,3})\./.exec(host);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (
+    host.startsWith('::') ||
+    /^(?:fc|fd)[0-9a-f]{2}:/i.test(host) ||
+    /^fe80:/i.test(host) ||
+    /^64:ff9b:/i.test(host) ||
+    /^2002:/i.test(host) ||
+    /^2001:(?:0{0,4}|db8):/i.test(host) ||
+    /^(?:0{1,4}:){5}ffff:/i.test(host) ||
+    /^(?:0{1,4}:){6}[0-9a-f]{1,4}:[0-9a-f]{1,4}$/i.test(host)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Ensures SEED_URL points only to localhost/127.0.0.1 (http or https) by default,
- * or to an explicit HTTPS endpoint when `allowRemoteHttps` (`ALLOW_REMOTE_SEED_URL=true`) is enabled.
+ * or to a non-private remote HTTPS endpoint when `allowRemoteHttps` (`ALLOW_REMOTE_SEED_URL=true`) is enabled.
  */
 export function validateSeedUrl(
   raw: string,
@@ -63,10 +107,11 @@ export function validateSeedUrl(
 
   const isLoopbackHost = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
   const isLocal = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLoopbackHost;
-  const isAllowedRemote = allowRemoteHttps && parsed.protocol === 'https:';
+  const isAllowedRemote =
+    allowRemoteHttps && parsed.protocol === 'https:' && !isPrivateOrReservedHost(parsed.hostname);
   if (!isLocal && !isAllowedRemote) {
     throw new Error(
-      'SEED_URL must use http(s)://127.0.0.1 or localhost (set ALLOW_REMOTE_SEED_URL=true for remote https://)'
+      'SEED_URL must use http(s)://127.0.0.1 or localhost (set ALLOW_REMOTE_SEED_URL=true for public remote https://)'
     );
   }
 

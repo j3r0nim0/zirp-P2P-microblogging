@@ -1,5 +1,5 @@
 import { getPublicKey, nip19 } from 'nostr-tools';
-import { db } from './db';
+import { db, type KeystoreRecord } from './db';
 import {
   deriveSecretFromMnemonic,
   generateMnemonicPhrase,
@@ -16,10 +16,12 @@ export interface ActiveIdentity {
 }
 
 /**
- * Encrypts `sk` with a non-extractable Web Crypto AES-GCM key in IndexedDB
- * and zeroes the plaintext secret key bytes before returning.
+ * Encrypts `sk` with a non-extractable Web Crypto AES-GCM key and zeroes plaintext
+ * key bytes before returning the record to store inside an IndexedDB transaction.
  */
-async function saveEncryptedSecretKey(sk: Uint8Array): Promise<ActiveIdentity> {
+async function prepareEncryptedSecretKeyRecord(
+  sk: Uint8Array
+): Promise<{ record: KeystoreRecord; identity: ActiveIdentity }> {
   try {
     const pubkey = getPublicKey(sk);
 
@@ -42,19 +44,20 @@ async function saveEncryptedSecretKey(sk: Uint8Array): Promise<ActiveIdentity> {
       skCopy.fill(0);
     }
 
-    await db.keystore.put({
-      id: PRIMARY_KEY_ID,
-      wrappingKey,
-      iv,
-      ciphertext,
-      pubkey,
-      createdAt: Math.floor(Date.now() / 1000),
-    });
-
     return {
-      pubkey,
-      npub: nip19.npubEncode(pubkey),
-      mode: 'local-webcrypto',
+      record: {
+        id: PRIMARY_KEY_ID,
+        wrappingKey,
+        iv,
+        ciphertext,
+        pubkey,
+        createdAt: Math.floor(Date.now() / 1000),
+      },
+      identity: {
+        pubkey,
+        npub: nip19.npubEncode(pubkey),
+        mode: 'local-webcrypto',
+      },
     };
   } finally {
     sk.fill(0);
@@ -63,9 +66,12 @@ async function saveEncryptedSecretKey(sk: Uint8Array): Promise<ActiveIdentity> {
 
 /**
  * Encrypts a normalized BIP-39 mnemonic phrase with its own non-extractable
- * Web Crypto AES-GCM wrapping key in IndexedDB and zeroes plaintext bytes.
+ * Web Crypto AES-GCM wrapping key and zeroes plaintext bytes before returning.
  */
-async function saveEncryptedMnemonic(phrase: string, pubkey: string): Promise<void> {
+async function prepareEncryptedMnemonicRecord(
+  phrase: string,
+  pubkey: string
+): Promise<KeystoreRecord> {
   const encoded = new TextEncoder().encode(normalizeMnemonicPhrase(phrase));
   try {
     const wrappingKey = await crypto.subtle.generateKey(
@@ -81,14 +87,14 @@ async function saveEncryptedMnemonic(phrase: string, pubkey: string): Promise<vo
       encoded
     );
 
-    await db.keystore.put({
+    return {
       id: MNEMONIC_KEY_ID,
       wrappingKey,
       iv,
       ciphertext,
       pubkey,
       createdAt: Math.floor(Date.now() / 1000),
-    });
+    };
   } finally {
     encoded.fill(0);
   }
@@ -123,11 +129,13 @@ export async function loadOrCreateIdentity(preferNip07 = false): Promise<ActiveI
 
   const phrase = generateMnemonicPhrase();
   const sk = deriveSecretFromMnemonic(phrase);
-  return db.transaction('rw', db.keystore, async () => {
-    const identity = await saveEncryptedSecretKey(sk);
-    await saveEncryptedMnemonic(phrase, identity.pubkey);
-    return identity;
+  const { record: keyRecord, identity } = await prepareEncryptedSecretKeyRecord(sk);
+  const mnemonicRecord = await prepareEncryptedMnemonicRecord(phrase, identity.pubkey);
+  await db.transaction('rw', db.keystore, async () => {
+    await db.keystore.put(keyRecord);
+    await db.keystore.put(mnemonicRecord);
   });
+  return identity;
 }
 
 /**
@@ -161,12 +169,13 @@ export async function importLocalNsec(rawInput: string): Promise<ActiveIdentity>
     }
   }
 
-  return db.transaction('rw', db.keystore, async () => {
-    const identity = await saveEncryptedSecretKey(sk);
+  const { record: keyRecord, identity } = await prepareEncryptedSecretKeyRecord(sk);
+  await db.transaction('rw', db.keystore, async () => {
+    await db.keystore.put(keyRecord);
     // Clear any previously stored mnemonic so a raw nsec import never exposes a stale phrase
     await db.keystore.delete(MNEMONIC_KEY_ID);
-    return identity;
   });
+  return identity;
 }
 
 /**
@@ -175,11 +184,13 @@ export async function importLocalNsec(rawInput: string): Promise<ActiveIdentity>
  */
 export async function importLocalMnemonic(phrase: string): Promise<ActiveIdentity> {
   const sk = deriveSecretFromMnemonic(phrase);
-  return db.transaction('rw', db.keystore, async () => {
-    const identity = await saveEncryptedSecretKey(sk);
-    await saveEncryptedMnemonic(phrase, identity.pubkey);
-    return identity;
+  const { record: keyRecord, identity } = await prepareEncryptedSecretKeyRecord(sk);
+  const mnemonicRecord = await prepareEncryptedMnemonicRecord(phrase, identity.pubkey);
+  await db.transaction('rw', db.keystore, async () => {
+    await db.keystore.put(keyRecord);
+    await db.keystore.put(mnemonicRecord);
   });
+  return identity;
 }
 
 /**
