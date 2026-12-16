@@ -164,12 +164,13 @@ describe('shards: multi-chunk buildRelaySyncFilters for >50 authors', () => {
       excludePubkeys: [excluded],
     });
 
-    // Bot filter + mod-pack filter + 3 human chunks (1 + 120 = 121 authors -> 50, 50, 21)
-    expect(filters).toHaveLength(5);
-    expect(filters[0]).toMatchObject({ kinds: [0, 1], '#t': ['zirp-bot'] });
-    expect(filters[1]).toMatchObject({ kinds: [1985], authors: [modPubkey] });
+    // Bot profile filter + bot post filter + mod-pack filter + 3 human chunks (1 + 120 = 121 authors -> 50, 50, 21)
+    expect(filters).toHaveLength(6);
+    expect(filters[0]).toEqual({ kinds: [0], '#t': ['zirp-bot'], limit: 100 });
+    expect(filters[1]).toEqual({ kinds: [1], '#t': ['zirp-bot'], since: 1_700_000_000, limit: 100 });
+    expect(filters[2]).toMatchObject({ kinds: [1985], authors: [modPubkey] });
 
-    const humanFilters = filters.slice(2);
+    const humanFilters = filters.slice(3);
     expect(humanFilters).toHaveLength(3);
     for (const f of humanFilters) {
       expect(f.kinds).toEqual([0, 1, 3, 6, 10002]);
@@ -181,6 +182,30 @@ describe('shards: multi-chunk buildRelaySyncFilters for >50 authors', () => {
     expect(combinedAuthors[0]).toBe(myPubkey);
     expect(combinedAuthors).not.toContain(excluded);
     expect(new Set(combinedAuthors).size).toBe(121);
+  });
+
+  it('applies botProfileSince only when requested so directory polling never crowds out older profiles', () => {
+    const pollingFilters = buildRelaySyncFilters({
+      since: 1_700_000_000,
+      modPackPubkeys: [],
+      hybridEnabled: false,
+    });
+    expect(pollingFilters[0]).toEqual({ kinds: [0], '#t': ['zirp-bot'], limit: 100 });
+    expect('since' in pollingFilters[0]).toBe(false);
+    expect(pollingFilters[1]).toEqual({ kinds: [1], '#t': ['zirp-bot'], since: 1_700_000_000, limit: 100 });
+
+    const streamFilters = buildRelaySyncFilters({
+      since: 1_700_000_000,
+      botProfileSince: 1_699_999_700,
+      modPackPubkeys: [],
+      hybridEnabled: false,
+    });
+    expect(streamFilters[0]).toEqual({
+      kinds: [0],
+      '#t': ['zirp-bot'],
+      since: 1_699_999_700,
+      limit: 100,
+    });
   });
 });
 

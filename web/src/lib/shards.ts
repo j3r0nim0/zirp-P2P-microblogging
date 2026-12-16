@@ -74,6 +74,7 @@ export const GLOBAL_LOBBY_SHARD = 'zirp-lobby-v1';
 
 export interface RelaySyncFilterParams {
   since: number;
+  botProfileSince?: number;
   modPackPubkeys: string[];
   hybridEnabled: boolean;
   myPubkey?: string;
@@ -82,21 +83,34 @@ export interface RelaySyncFilterParams {
 }
 
 /**
- * Builds Nostr REQ filter objects for relay polling and streaming. Always includes
- * bot posts (`#t: ['zirp-bot']`) and subscribed NIP-32 mod packs, and optionally
- * adds chunked batches of <=50 followed human authors when Hybrid Nostr Relay Sync
- * is enabled (including NIP-65 `kind: 10002` relay lists).
+ * Builds Nostr REQ filter objects for relay polling and streaming. Separates
+ * replaceable bot directory profiles (`kind: 0`, `#t: ['zirp-bot']`) from
+ * high-volume bot posts (`kind: 1`) so frequent posts cannot crowd profiles
+ * out of relay limits, always includes subscribed NIP-32 mod packs, and
+ * optionally adds chunked batches of <=50 followed human authors when Hybrid
+ * Nostr Relay Sync is enabled (including NIP-65 `kind: 10002` relay lists).
  */
 export function buildRelaySyncFilters({
   since,
+  botProfileSince,
   modPackPubkeys,
   hybridEnabled,
   myPubkey,
   followedPubkeys = [],
   excludePubkeys = [],
 }: RelaySyncFilterParams): Record<string, unknown>[] {
+  const botProfileFilter: Record<string, unknown> = {
+    kinds: [0],
+    '#t': ['zirp-bot'],
+    limit: 100,
+  };
+  if (typeof botProfileSince === 'number') {
+    botProfileFilter.since = botProfileSince;
+  }
+
   const filters: Record<string, unknown>[] = [
-    { kinds: [0, 1], '#t': ['zirp-bot'], since, limit: 100 },
+    botProfileFilter,
+    { kinds: [1], '#t': ['zirp-bot'], since, limit: 100 },
   ];
 
   if (modPackPubkeys.length > 0) {
