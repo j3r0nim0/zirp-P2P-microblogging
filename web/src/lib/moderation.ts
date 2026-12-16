@@ -21,14 +21,45 @@ export async function addToLocalBlacklist(
 
   if (type === 'pubkey') {
     await db.events.where('pubkey').equals(normalizedKey).delete();
+    await db.events
+      .where('kind')
+      .equals(6)
+      .filter((ev) => {
+        if (ev.tags.some((t) => t[0] === 'p' && t[1] === normalizedKey)) return true;
+        if (!ev.content) return false;
+        try {
+          const parsed = JSON.parse(ev.content) as { pubkey?: string };
+          return parsed?.pubkey === normalizedKey;
+        } catch {
+          return false;
+        }
+      })
+      .delete();
   } else if (type === 'event') {
     await db.events.delete(normalizedKey);
     await db.events.where('reply_to').equals(normalizedKey).delete();
+    await db.events.where('repost_of').equals(normalizedKey).delete();
   } else if (type === 'word') {
     await db.events
       .where('kind')
       .equals(1)
       .filter((ev) => ev.content.toLowerCase().includes(normalizedKey))
+      .delete();
+    await db.events
+      .where('kind')
+      .equals(6)
+      .filter((ev) => {
+        if (!ev.content) return false;
+        try {
+          const parsed = JSON.parse(ev.content) as { content?: string };
+          return (
+            typeof parsed?.content === 'string' &&
+            parsed.content.toLowerCase().includes(normalizedKey)
+          );
+        } catch {
+          return false;
+        }
+      })
       .delete();
   }
 }

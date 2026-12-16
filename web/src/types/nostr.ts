@@ -169,6 +169,7 @@ export type WorkerResponse =
       tags: string[][];
       id: string;
       bits: number;
+      error?: string;
     };
 
 export interface MeshStatus {

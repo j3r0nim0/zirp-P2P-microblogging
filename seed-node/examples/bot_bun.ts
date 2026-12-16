@@ -60,6 +60,54 @@ function printUsage(): void {
   console.log(usage);
 }
 
+function isPrivateOrReservedHost(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (
+    !host ||
+    host.includes("%") ||
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "::" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return true;
+  }
+  if (
+    /^0\./.test(host) ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
+  ) {
+    return true;
+  }
+  const m172 = /^172\.(\d{1,3})\./.exec(host);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (
+    host.startsWith("::") ||
+    /^(?:fc|fd)[0-9a-f]{2}:/i.test(host) ||
+    /^fe80:/i.test(host) ||
+    /^64:ff9b:/i.test(host) ||
+    /^2002:/i.test(host) ||
+    /^2001:(?:0{0,4}|db8):/i.test(host) ||
+    /^(?:0{1,4}:){5}ffff:/i.test(host) ||
+    /^(?:0{1,4}:){6}[0-9a-f]{1,4}:[0-9a-f]{1,4}$/i.test(host)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeLogText(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 300);
+}
+
 function normalizeSeedUrl(raw: string | undefined): string {
   const candidate = (raw ?? DEFAULT_SEED_URL).trim();
   if (!candidate) {
@@ -70,7 +118,7 @@ function normalizeSeedUrl(raw: string | undefined): string {
   try {
     parsed = new URL(candidate);
   } catch {
-    console.error(`Error: invalid SEED_URL "${candidate}".`);
+    console.error(`Error: invalid SEED_URL "${sanitizeLogText(candidate)}".`);
     process.exit(2);
   }
   if (parsed.username || parsed.password) {
@@ -81,11 +129,15 @@ function normalizeSeedUrl(raw: string | undefined): string {
     console.error("Error: SEED_URL must not contain query parameters or hash fragments.");
     process.exit(2);
   }
-  const isLocalHttp =
-    parsed.protocol === "http:" &&
-    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
-  if (parsed.protocol !== "https:" && !isLocalHttp) {
-    console.error("Error: SEED_URL must use http://127.0.0.1, http://localhost, or https://.");
+  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+  const isLocal = (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopback;
+  const allowRemote = process.env.ALLOW_REMOTE_SEED_URL === "true";
+  const isAllowedRemote =
+    allowRemote && parsed.protocol === "https:" && !isPrivateOrReservedHost(parsed.hostname);
+  if (!isLocal && !isAllowedRemote) {
+    console.error(
+      "Error: SEED_URL must use http(s)://127.0.0.1 or localhost (set ALLOW_REMOTE_SEED_URL=true for public remote https://).",
+    );
     process.exit(2);
   }
   return parsed.toString().replace(/\/+$/, "");
@@ -123,14 +175,14 @@ async function apiRequest<T>(
 
   const text = await response.text();
   if (!response.ok) {
-    console.error(`HTTP ${response.status} ${response.statusText}: ${text}`);
+    console.error(`HTTP ${response.status} ${response.statusText}: ${sanitizeLogText(text)}`);
     process.exit(1);
   }
 
   try {
     return JSON.parse(text) as T;
   } catch {
-    console.error(`Invalid JSON response from ${url}: ${text}`);
+    console.error(`Invalid JSON response from ${url}: ${sanitizeLogText(text)}`);
     process.exit(1);
   }
 }

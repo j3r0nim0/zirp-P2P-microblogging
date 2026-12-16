@@ -183,6 +183,20 @@ describe('pow: countLeadingZeroBits & mineNip13Nonce', () => {
     expect(nonceTag?.[1]).toMatch(/^\d+$/);
     expect(nonceTag?.[2]).toBe(String(targetBits));
   });
+
+  it('clamps non-finite targetBits safely without hanging', () => {
+    const baseEvent = {
+      pubkey: '1'.repeat(64),
+      created_at: Math.floor(Date.now() / 1000),
+      kind: 1,
+      tags: [],
+      content: 'Clamped PoW test',
+    };
+    const nanRes = mineNip13Nonce(baseEvent, Number.NaN);
+    expect(nanRes.id).toMatch(/^[0-9a-f]{64}$/);
+    const negRes = mineNip13Nonce(baseEvent, -5);
+    expect(negRes.id).toMatch(/^[0-9a-f]{64}$/);
+  });
 });
 
 describe('negentropy: computeFingerprint, buildRanges & diffRanges', () => {

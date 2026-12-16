@@ -19,6 +19,7 @@ import {
   buildNip65EventTemplate,
   chunkAuthors,
   isValidWssUrl,
+  normalizeWsFallbackUrl,
   parseNip65Relays,
 } from './relayStream';
 import {
@@ -348,8 +349,11 @@ class MeshController {
       }
     }
 
-    if (settings.useWsRelayFallback && settings.wsRelayFallbackUrl.trim()) {
-      this.activeRelays = [settings.wsRelayFallbackUrl.trim()];
+    const validFallback = settings.useWsRelayFallback
+      ? normalizeWsFallbackUrl(settings.wsRelayFallbackUrl)
+      : null;
+    if (validFallback) {
+      this.activeRelays = [validFallback];
       this.mode = 'ws-fallback';
     } else {
       this.activeRelays = DEFAULT_NOSTR_RELAYS;
@@ -1052,11 +1056,19 @@ class MeshController {
             r &&
             typeof r.minTime === 'number' &&
             typeof r.maxTime === 'number' &&
+            Number.isSafeInteger(r.minTime) &&
+            Number.isSafeInteger(r.maxTime) &&
             r.minTime <= r.maxTime &&
             r.minTime >= since - 3600 &&
             r.maxTime <= now + 600 &&
             typeof r.count === 'number' &&
-            r.count >= 0
+            Number.isSafeInteger(r.count) &&
+            r.count >= 0 &&
+            r.count <= 100_000 &&
+            typeof r.fingerprint === 'string' &&
+            /^[0-9a-f]{32}$/.test(r.fingerprint) &&
+            (r.minId === undefined || (typeof r.minId === 'string' && /^[0-9a-f]{64}$/.test(r.minId))) &&
+            (r.maxId === undefined || (typeof r.maxId === 'string' && /^[0-9a-f]{64}$/.test(r.maxId)))
         );
         if (validRanges.length === 0) return;
         if (!areRangesDisjointAndSorted(validRanges)) {
@@ -1307,6 +1319,9 @@ class MeshController {
           targetBits: minePowBits,
         });
         if (powRes.type === 'POW_RESULT') {
+          if (powRes.error) {
+            throw new Error(powRes.error);
+          }
           preparedTemplate = { ...template, tags: powRes.tags };
         }
       }
