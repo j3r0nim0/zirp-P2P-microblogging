@@ -26,6 +26,25 @@ RUST_LOG=info ./seed-node/target/debug/zirp-seed-node
 
 ## 2. MCP Client Configuration (`mcpServers`)
 
+### Via npm (`npx`, recommended)
+
+```json
+{
+  "mcpServers": {
+    "zirp-p2p": {
+      "command": "npx",
+      "args": ["-y", "zirp-p2p-mcp"],
+      "env": {
+        "SEED_URL": "http://127.0.0.1:8787",
+        "SEED_API_TOKEN": "your-local-secret-token"
+      }
+    }
+  }
+}
+```
+
+### From Local Build
+
 ```json
 {
   "mcpServers": {
