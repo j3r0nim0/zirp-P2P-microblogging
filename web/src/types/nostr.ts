@@ -77,6 +77,8 @@ export interface AppSettings {
   useCustomIceServers: boolean;
   forceTurnRelay?: boolean;
   enableHybridRelaySync?: boolean;
+  enableEncryptedPrefsSync?: boolean;
+  prefsUpdatedAt?: number;
   welcomeBotSeeded?: boolean;
   ipNoticeDismissed?: boolean;
 }
@@ -102,6 +104,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   useCustomIceServers: false,
   forceTurnRelay: false,
   enableHybridRelaySync: false,
+  enableEncryptedPrefsSync: false,
   welcomeBotSeeded: false,
   ipNoticeDismissed: false,
 };
@@ -132,6 +135,11 @@ export type WorkerRequest =
     }
   | {
       type: 'SYNC_ENCRYPTED_MUTE_LIST';
+      requestId: string;
+      myPubkey: string;
+    }
+  | {
+      type: 'SYNC_ENCRYPTED_PREFS';
       requestId: string;
       myPubkey: string;
     }

@@ -8,8 +8,14 @@ import {
   loadPrefetchedWotContext,
   type PrefetchedWotContext,
 } from '../lib/heuristics';
+import {
+  applyDecryptedMuteTags,
+  applyDecryptedPrefsPayload,
+  buildEncryptedPrefsPayload,
+  ENCRYPTED_PREFS_D_TAG,
+  isPrivateSelfEventKind,
+} from '../lib/encryptedPrefs';
 import { decryptLocalSecretKeyBytes } from '../lib/keystore';
-import { addToLocalBlacklist } from '../lib/moderation';
 import { countLeadingZeroBits, mineNip13Nonce } from '../lib/pow';
 import {
   isBotTaggedEvent,
@@ -162,15 +168,26 @@ async function mergeSelfMuteListInWorker(encryptedContent: string, myPubkey: str
     sk = await decryptLocalSecretKeyBytes();
     const convKey = nip44.v2.utils.getConversationKey(sk, myPubkey);
     const plain = nip44.v2.decrypt(encryptedContent, convKey);
-    const parsed = JSON.parse(plain) as string[][];
-    if (!Array.isArray(parsed)) return;
+    await applyDecryptedMuteTags(plain);
+  } catch {
+    // Ignore if encrypted for another key or NIP-07 mode
+  } finally {
+    if (sk) sk.fill(0);
+  }
+}
 
-    for (const tag of parsed) {
-      if (!Array.isArray(tag) || tag.length < 2) continue;
-      if (tag[0] === 'p') await addToLocalBlacklist(tag[1], 'pubkey');
-      else if (tag[0] === 'e') await addToLocalBlacklist(tag[1], 'event');
-      else if (tag[0] === 'word') await addToLocalBlacklist(tag[1], 'word');
-    }
+async function mergeSelfEncryptedPrefsInWorker(
+  encryptedContent: string,
+  myPubkey: string,
+  createdAt: number
+): Promise<void> {
+  if (!encryptedContent) return;
+  let sk: Uint8Array | null = null;
+  try {
+    sk = await decryptLocalSecretKeyBytes();
+    const convKey = nip44.v2.utils.getConversationKey(sk, myPubkey);
+    const plain = nip44.v2.decrypt(encryptedContent, convKey);
+    await applyDecryptedPrefsPayload(plain, createdAt);
   } catch {
     // Ignore if encrypted for another key or NIP-07 mode
   } finally {
@@ -274,6 +291,11 @@ async function indexSideEffects(ev: NostrEvent, myPubkey?: string): Promise<void
     return;
   }
 
+  if (ev.kind === 30078 && myPubkey && ev.pubkey === myPubkey) {
+    await mergeSelfEncryptedPrefsInWorker(ev.content, myPubkey, ev.created_at);
+    return;
+  }
+
   if (ev.kind === 1984) {
     const pTag = ev.tags.find((t) => t[0] === 'p' && /^[0-9a-f]{64}$/.test(t[1] ?? ''));
     const eTag = ev.tags.find((t) => t[0] === 'e' && /^[0-9a-f]{64}$/.test(t[1] ?? ''));
@@ -342,8 +364,11 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
       continue;
     }
 
-    // 2. Reject remote kind: 10000 mute lists not authored by myPubkey (privacy + storage hygiene)
-    if (ev.kind === 10000 && (!myPubkey || ev.pubkey !== myPubkey)) {
+    // 2. Reject private self events (kind 10000/30078) unless self-authored from local or self relay pull
+    const isTrustedPrivateSelf =
+      Boolean(myPubkey && ev.pubkey === myPubkey) &&
+      (peerId === 'local' || peerId === 'nostr-relay-self');
+    if (isPrivateSelfEventKind(ev.kind) && !isTrustedPrivateSelf) {
       rejectedCount++;
       continue;
     }
@@ -491,11 +516,11 @@ async function handleIngest(events: NostrEvent[], peerId: string, myPubkey?: str
         suspectedAutomated = behavioral.suspectedAutomated;
       }
 
-      // Never gossip private kind: 10000 mute lists, consensus-reclassified unlabeled bots,
+      // Never gossip private kind: 10000/30078 self events, consensus-reclassified unlabeled bots,
       // or behaviorally flagged non-declared-bot non-self events back out to public shards
       const suppressGossip =
         suppressReclassifiedBotGossip || (suspectedAutomated && !isBot && !isSelf);
-      if (ev.kind !== 10000 && !suppressGossip) {
+      if (!isPrivateSelfEventKind(ev.kind) && !suppressGossip) {
         accepted.push(ev);
       }
     }
@@ -571,6 +596,46 @@ self.onmessage = async (msg: MessageEvent<WorkerRequest>) => {
         type: 'SIGN_RESULT',
         requestId: req.requestId,
         error: err instanceof Error ? err.message : 'Failed to encrypt mute list',
+      };
+      self.postMessage(res);
+    } finally {
+      if (sk) sk.fill(0);
+    }
+    return;
+  }
+
+  if (req.type === 'SYNC_ENCRYPTED_PREFS') {
+    let sk: Uint8Array | null = null;
+    try {
+      const createdAt = Math.floor(Date.now() / 1000);
+      const payload = await buildEncryptedPrefsPayload(createdAt);
+
+      sk = await decryptLocalSecretKeyBytes();
+      const convKey = nip44.v2.utils.getConversationKey(sk, req.myPubkey);
+      const encryptedContent = nip44.v2.encrypt(JSON.stringify(payload), convKey);
+
+      const signed = finalizeEvent(
+        {
+          kind: 30078,
+          created_at: createdAt,
+          tags: [['d', ENCRYPTED_PREFS_D_TAG]],
+          content: encryptedContent,
+        },
+        sk
+      ) as NostrEvent;
+
+      await handleIngest([signed], 'local', req.myPubkey);
+      const res: WorkerResponse = {
+        type: 'SIGN_RESULT',
+        requestId: req.requestId,
+        event: signed,
+      };
+      self.postMessage(res);
+    } catch (err) {
+      const res: WorkerResponse = {
+        type: 'SIGN_RESULT',
+        requestId: req.requestId,
+        error: err instanceof Error ? err.message : 'Failed to encrypt preferences',
       };
       self.postMessage(res);
     } finally {

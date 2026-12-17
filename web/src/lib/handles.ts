@@ -1,16 +1,32 @@
 import { nip19 } from 'nostr-tools';
 
 /**
- * Decodes an `npub1…`, `nostr:npub1…`, `?follow=npub1…` URL, or 64-char hex pubkey
- * into lowercase 64-char hex, or null.
+ * Extracts a `?follow=` or `#follow=` / `#/follow=` / `#?follow=` invite parameter
+ * from a URL search + hash pair.
+ */
+export function extractFollowParamFromLocation(
+  loc?: Pick<Location, 'search' | 'hash'>
+): string | null {
+  if (!loc) return null;
+  const searchFollow = new URLSearchParams(loc.search ?? '').get('follow')?.trim();
+  if (searchFollow) return searchFollow;
+  const hashPart = (loc.hash ?? '').replace(/^#\/?\??/, '');
+  const hashFollow = new URLSearchParams(hashPart).get('follow')?.trim();
+  return hashFollow || null;
+}
+
+/**
+ * Decodes an `npub1…`, `nostr:npub1…`, `?follow=npub1…` / `#follow=npub1…` URL,
+ * or 64-char hex pubkey into lowercase 64-char hex, or null.
  */
 export function decodePubkeyInput(raw: string): string | null {
   let candidate = raw.trim();
   if (/^https?:\/\//i.test(candidate)) {
     try {
-      const follow = new URL(candidate).searchParams.get('follow');
+      const parsed = new URL(candidate);
+      const follow = extractFollowParamFromLocation(parsed);
       if (!follow) return null;
-      candidate = follow.trim();
+      candidate = follow;
     } catch {
       return null;
     }

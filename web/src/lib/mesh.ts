@@ -1,5 +1,12 @@
 import { joinRoom, scale, type DataPayload, type Room } from 'trystero';
-import { db, getSettings, runLruEviction } from './db';
+import { db, getSettings, runLruEviction, updateSettings } from './db';
+import {
+  applyDecryptedMuteTags,
+  applyDecryptedPrefsPayload,
+  buildEncryptedPrefsPayload,
+  ENCRYPTED_PREFS_D_TAG,
+  isPrivateSelfEventKind,
+} from './encryptedPrefs';
 import type { ActiveIdentity } from './keystore';
 import { buildReportTemplate } from './moderation';
 import { buildRanges, diffRanges, areRangesDisjointAndSorted } from './negentropy';
@@ -94,6 +101,7 @@ class MeshController {
   private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
   private forceTurnRelay = false;
   private hybridRelaySync = false;
+  private encryptedPrefsSync = false;
   private relayFirstMode = false;
   private shardCount = DEFAULT_SHARD_COUNT;
   private mode: 'nostr-relays' | 'ws-fallback' = 'nostr-relays';
@@ -148,14 +156,17 @@ class MeshController {
         const stored = await db.events.get(data.eventId);
         if (
           stored &&
-          stored.kind !== 10000 &&
           stored.pubkey !== WELCOME_BOT_PUBKEY &&
           Boolean(this.myPubkey && stored.pubkey === this.myPubkey)
         ) {
           const { id, pubkey, created_at, kind, tags, content, sig } = stored;
           const verifiedEvent: NostrEvent = { id, pubkey, created_at, kind, tags, content, sig };
-          this.gossipEvents([verifiedEvent]);
-          void this.publishEventToRelays(verifiedEvent);
+          if (!isPrivateSelfEventKind(stored.kind)) {
+            this.gossipEvents([verifiedEvent]);
+            void this.publishEventToRelays(verifiedEvent);
+          } else if (this.encryptedPrefsSync) {
+            void this.publishEventToRelays(verifiedEvent);
+          }
         }
       } else if (data.type === 'STATUS_UPDATE' && data.status && !this.isLeader) {
         this.emitStatus(data.status);
@@ -173,6 +184,7 @@ class MeshController {
     this.purged = true;
     this.isLeader = false;
     this.hybridRelaySync = false;
+    this.encryptedPrefsSync = false;
 
     if (this.relaySyncTimer !== null) {
       clearTimeout(this.relaySyncTimer);
@@ -237,13 +249,17 @@ class MeshController {
     }
   }
 
-  public async switchIdentitySession(nextPubkey: string, prevPubkey?: string): Promise<void> {
+  public async switchIdentitySession(
+    nextPubkey: string,
+    prevPubkey?: string,
+    restoredIdentity?: ActiveIdentity
+  ): Promise<void> {
     if (prevPubkey && prevPubkey !== nextPubkey) {
       await db.blacklist.clear();
       await db.events
         .where('[pubkey+created_at]')
         .between([prevPubkey, 0], [prevPubkey, Number.MAX_SAFE_INTEGER])
-        .filter((e) => e.kind === 10000)
+        .filter((e) => isPrivateSelfEventKind(e.kind))
         .delete();
     }
     await this.callWorker({
@@ -253,6 +269,9 @@ class MeshController {
     this.setMyPubkey(nextPubkey);
     if (this.isLeader) {
       void this.syncBotsFromRelays();
+    }
+    if (restoredIdentity) {
+      void this.pullSelfAccountStateFromRelays(restoredIdentity);
     }
   }
 
@@ -385,6 +404,7 @@ class MeshController {
         : DEFAULT_ICE_SERVERS;
     this.forceTurnRelay = Boolean(settings.useCustomIceServers && settings.forceTurnRelay);
     this.hybridRelaySync = Boolean(settings.enableHybridRelaySync);
+    this.encryptedPrefsSync = Boolean(settings.enableEncryptedPrefsSync);
     this.relayFirstMode = Boolean(settings.relayFirstMode);
     this.shardCount = normalizeShardCount(settings.shardCount);
 
@@ -555,6 +575,32 @@ class MeshController {
         finish();
       }
     });
+  }
+
+  public setEncryptedPrefsSync(enabled: boolean) {
+    this.encryptedPrefsSync = enabled;
+  }
+
+  public async reloadRuntimeSettings(): Promise<void> {
+    const settings = await getSettings();
+    this.hybridRelaySync = Boolean(settings.enableHybridRelaySync);
+    this.encryptedPrefsSync = Boolean(settings.enableEncryptedPrefsSync);
+    this.relayFirstMode = Boolean(settings.relayFirstMode);
+    this.iceServers =
+      settings.useCustomIceServers && settings.customIceServers?.trim()
+        ? parseIceServersInput(settings.customIceServers)
+        : DEFAULT_ICE_SERVERS;
+    this.forceTurnRelay = Boolean(settings.useCustomIceServers && settings.forceTurnRelay);
+    await this.setShardCount(settings.shardCount ?? DEFAULT_SHARD_COUNT);
+    if (this.isLeader) {
+      if (this.hybridRelaySync) {
+        void this.startRelayStream();
+      } else {
+        this.stopRelayStream();
+      }
+      await this.joinWotShards();
+    }
+    this.emitStatus();
   }
 
   public setHybridRelaySync(enabled: boolean) {
@@ -740,8 +786,8 @@ class MeshController {
 
     for (const ev of events) {
       if (!ev || typeof ev.id !== 'string') continue;
-      // Keep kind: 10000 mute lists and local welcome bot strictly excluded
-      if (ev.kind === 10000 || ev.pubkey === WELCOME_BOT_PUBKEY) continue;
+      // Keep private self events (10000/30078) and local welcome bot strictly excluded
+      if (isPrivateSelfEventKind(ev.kind) || ev.pubkey === WELCOME_BOT_PUBKEY) continue;
       if (!this.streamBuffer.has(ev.id) && this.streamBuffer.size < 200) {
         this.streamBuffer.set(ev.id, ev);
       }
@@ -843,8 +889,12 @@ class MeshController {
 
   private async publishEventToRelays(event: NostrEvent): Promise<void> {
     if (!this.isLeader || this.activeRelays.length === 0) return;
-    if (event.kind === 10000 || event.pubkey === WELCOME_BOT_PUBKEY) return;
-    if (!this.hybridRelaySync && event.kind !== 10002) return;
+    if (event.pubkey === WELCOME_BOT_PUBKEY) return;
+    if (isPrivateSelfEventKind(event.kind)) {
+      if (!this.encryptedPrefsSync || !this.myPubkey || event.pubkey !== this.myPubkey) return;
+    } else if (!this.hybridRelaySync && event.kind !== 10002) {
+      return;
+    }
 
     const { write } = await this.getOutboxRelays();
     const targetSet = new Set<string>(write);
@@ -918,7 +968,7 @@ class MeshController {
           if (
             ev &&
             typeof ev.id === 'string' &&
-            ev.kind !== 10000 &&
+            !isPrivateSelfEventKind(ev.kind) &&
             ev.pubkey !== WELCOME_BOT_PUBKEY &&
             !deduped.has(ev.id)
           ) {
@@ -1015,7 +1065,7 @@ class MeshController {
         .between(since, now + 300, true, true)
         .filter(
           (e) =>
-            e.kind !== 10000 &&
+            !isPrivateSelfEventKind(e.kind) &&
             e.pubkey !== WELCOME_BOT_PUBKEY &&
             getAuthorShard(e.pubkey, this.shardCount) === shardId
         )
@@ -1104,7 +1154,7 @@ class MeshController {
           .between(sliceMin, sliceMax, true, true)
           .filter(
             (e) =>
-              e.kind !== 10000 &&
+              !isPrivateSelfEventKind(e.kind) &&
               e.pubkey !== WELCOME_BOT_PUBKEY &&
               getAuthorShard(e.pubkey, this.shardCount) === shardId
           )
@@ -1149,11 +1199,11 @@ class MeshController {
         for (const id of safeIds) offered.delete(id);
 
         const found = await db.events.bulkGet(safeIds);
-        // Never serve private kind: 10000 mute lists or local NPC guide to peers
+        // Never serve private kind: 10000/30078 self events or local NPC guide to peers
         const wireEvents: NostrEvent[] = found
           .filter(
             (e): e is NonNullable<typeof e> =>
-              Boolean(e) && e!.kind !== 10000 && e!.pubkey !== WELCOME_BOT_PUBKEY
+              Boolean(e) && !isPrivateSelfEventKind(e!.kind) && e!.pubkey !== WELCOME_BOT_PUBKEY
           )
           .map(({ id, pubkey, created_at, kind, tags, content, sig }) => ({
             id,
@@ -1288,7 +1338,7 @@ class MeshController {
 
   private gossipEvents(events: NostrEvent[], excludePeerId?: string) {
     const publicEvents = events.filter(
-      (e) => e.kind !== 10000 && e.pubkey !== WELCOME_BOT_PUBKEY
+      (e) => !isPrivateSelfEventKind(e.kind) && e.pubkey !== WELCOME_BOT_PUBKEY
     );
     if (publicEvents.length === 0) return;
 
@@ -1374,9 +1424,15 @@ class MeshController {
       signed = res.event;
     }
 
-    if (signed.kind !== 10000) {
+    if (!isPrivateSelfEventKind(signed.kind)) {
       if (this.isLeader) {
         this.gossipEvents([signed]);
+        void this.publishEventToRelays(signed);
+      } else {
+        this.channel.postMessage({ type: 'PUBLISH_EVENT_ID', eventId: signed.id } satisfies TabBroadcast);
+      }
+    } else if (this.encryptedPrefsSync) {
+      if (this.isLeader) {
         void this.publishEventToRelays(signed);
       } else {
         this.channel.postMessage({ type: 'PUBLISH_EVENT_ID', eventId: signed.id } satisfies TabBroadcast);
@@ -1640,7 +1696,8 @@ class MeshController {
 
   /**
    * Encrypts & signs kind: 10000 inside the Web Worker (or via NIP-07 nip44),
-   * keeping kind: 10000 strictly excluded from public shard gossip.
+   * keeping kind: 10000 strictly excluded from public shard gossip and only
+   * mirroring to relays when opt-in encryptedPrefsSync is enabled.
    */
   public async syncMuteList(identity: ActiveIdentity): Promise<NostrEvent | null> {
     if (identity.mode === 'nip07' && window.nostr?.nip44) {
@@ -1664,10 +1721,138 @@ class MeshController {
         requestId: crypto.randomUUID(),
         myPubkey: identity.pubkey,
       });
-      return res.type === 'SIGN_RESULT' ? (res.event ?? null) : null;
+      const signed = res.type === 'SIGN_RESULT' ? (res.event ?? null) : null;
+      if (signed && this.encryptedPrefsSync) {
+        if (this.isLeader) {
+          void this.publishEventToRelays(signed);
+        } else {
+          this.channel.postMessage({ type: 'PUBLISH_EVENT_ID', eventId: signed.id } satisfies TabBroadcast);
+        }
+      }
+      return signed;
     }
 
     return null;
+  }
+
+  /**
+   * Encrypts & signs replaceable NIP-78 preferences (kind: 30078, d=zirp-prefs-v1),
+   * keeping ciphertext strictly off public WebRTC shards and publishing to relays
+   * only when opt-in encryptedPrefsSync is enabled.
+   */
+  public async syncEncryptedPreferences(identity: ActiveIdentity): Promise<NostrEvent | null> {
+    let signed: NostrEvent | null = null;
+    if (identity.mode === 'nip07' && window.nostr?.nip44) {
+      const createdAt = Math.floor(Date.now() / 1000);
+      const payload = await buildEncryptedPrefsPayload(createdAt);
+      const encrypted = await window.nostr.nip44.encrypt(
+        identity.pubkey,
+        JSON.stringify(payload)
+      );
+      signed = await this.signAndBroadcast(
+        {
+          kind: 30078,
+          created_at: createdAt,
+          tags: [['d', ENCRYPTED_PREFS_D_TAG]],
+          content: encrypted,
+        },
+        identity
+      );
+    } else if (identity.mode === 'local-webcrypto') {
+      const res = await this.callWorker({
+        type: 'SYNC_ENCRYPTED_PREFS',
+        requestId: crypto.randomUUID(),
+        myPubkey: identity.pubkey,
+      });
+      signed = res.type === 'SIGN_RESULT' ? (res.event ?? null) : null;
+      if (signed && this.encryptedPrefsSync) {
+        if (this.isLeader) {
+          void this.publishEventToRelays(signed);
+        } else {
+          this.channel.postMessage({ type: 'PUBLISH_EVENT_ID', eventId: signed.id } satisfies TabBroadcast);
+        }
+      }
+    }
+
+    if (signed) {
+      await updateSettings({ prefsUpdatedAt: signed.created_at });
+    }
+    return signed;
+  }
+
+  /**
+   * Pulls self-authored replaceable state (kind 0, 3, 10000, 10002, 30078)
+   * directly from configured relays so cross-mirror logins restore profile,
+   * follows, relays, and (when decryptable) encrypted mutes & preferences.
+   */
+  public async pullSelfAccountStateFromRelays(identity: ActiveIdentity): Promise<number> {
+    if (this.activeRelays.length === 0) return 0;
+    try {
+      const { read } = await this.getOutboxRelays();
+      const relays = read.length > 0 ? read : this.activeRelays;
+      const filter = {
+        kinds: [0, 3, 10000, 10002, 30078],
+        authors: [identity.pubkey],
+        limit: 20,
+      };
+      const settled = await Promise.allSettled(
+        relays.map((relay) => this.queryRelayOnce(relay, filter))
+      );
+
+      const latestBySlot = new Map<string, NostrEvent>();
+      for (const item of settled) {
+        if (item.status !== 'fulfilled') continue;
+        for (const ev of item.value) {
+          if (!ev || typeof ev.id !== 'string' || ev.pubkey !== identity.pubkey) continue;
+          const dTag = ev.kind === 30078 ? (ev.tags.find((t) => t[0] === 'd')?.[1] ?? '') : '';
+          const slot = `${ev.kind}:${dTag}`;
+          const prev = latestBySlot.get(slot);
+          if (
+            !prev ||
+            ev.created_at > prev.created_at ||
+            (ev.created_at === prev.created_at && ev.id < prev.id)
+          ) {
+            latestBySlot.set(slot, ev);
+          }
+        }
+      }
+
+      const events = Array.from(latestBySlot.values());
+      if (events.length === 0) return 0;
+
+      const res = await this.callWorker({
+        type: 'INGEST_EVENTS',
+        requestId: crypto.randomUUID(),
+        events,
+        peerId: 'nostr-relay-self',
+        myPubkey: identity.pubkey,
+      });
+
+      if (identity.mode === 'nip07' && window.nostr?.nip44?.decrypt) {
+        for (const ev of events) {
+          if (ev.kind === 10000 && ev.content) {
+            try {
+              const plain = await window.nostr.nip44.decrypt(identity.pubkey, ev.content);
+              await applyDecryptedMuteTags(plain);
+            } catch {
+              // Ignore undecryptable NIP-07 ciphertext
+            }
+          } else if (ev.kind === 30078 && ev.content) {
+            try {
+              const plain = await window.nostr.nip44.decrypt(identity.pubkey, ev.content);
+              await applyDecryptedPrefsPayload(plain, ev.created_at);
+            } catch {
+              // Ignore undecryptable NIP-07 ciphertext
+            }
+          }
+        }
+      }
+
+      await this.reloadRuntimeSettings();
+      return res.type === 'INGEST_RESULT' ? res.accepted.length : events.length;
+    } catch {
+      return 0;
+    }
   }
 }
 

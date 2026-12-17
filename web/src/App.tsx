@@ -7,6 +7,7 @@ import {
   Bot,
   Check,
   Copy,
+  Download,
   HelpCircle,
   Home,
   KeyRound,
@@ -17,6 +18,7 @@ import {
   Shield,
   ShieldCheck,
   Trash2,
+  Upload,
   UserMinus,
   UserPlus,
   Users,
@@ -28,7 +30,13 @@ import { BotsTab } from './components/BotsTab';
 import { ModerationTab } from './components/ModerationTab';
 import { PostCard } from './components/PostCard';
 import { db, getSettings, updateSettings } from './lib/db';
-import { decodePubkeyInput, formatHandle, getInviteTarget, shortKey } from './lib/handles';
+import {
+  decodePubkeyInput,
+  extractFollowParamFromLocation,
+  formatHandle,
+  getInviteTarget,
+  shortKey,
+} from './lib/handles';
 import {
   assessEventQuarantine,
   assessPubkey,
@@ -48,6 +56,7 @@ import { mesh } from './lib/mesh';
 import { isValidMnemonicPhrase } from './lib/mnemonic';
 import { addToLocalBlacklist, isEventMuted, removeFromLocalBlacklist } from './lib/moderation';
 import { MAX_POST_CHARS, sanitizePostText } from './lib/sanitizer';
+import { exportEncryptedSessionBundle, importEncryptedSessionBundle } from './lib/sessionBundle';
 import { seedWelcomeBotIfFirstRun, WELCOME_BOT_PUBKEY } from './lib/welcomeBot';
 import {
   DEFAULT_SETTINGS,
@@ -84,6 +93,16 @@ export default function App() {
   const [devicePurged, setDevicePurged] = useState(false);
   const [importNsecError, setImportNsecError] = useState<string | null>(null);
   const [importNsecDone, setImportNsecDone] = useState(false);
+  const [bundleExportPassphrase, setBundleExportPassphrase] = useState('');
+  const [bundleExporting, setBundleExporting] = useState(false);
+  const [bundleExportError, setBundleExportError] = useState<string | null>(null);
+  const [bundleCopied, setBundleCopied] = useState(false);
+  const [bundleImportInput, setBundleImportInput] = useState('');
+  const [bundleImportPassphrase, setBundleImportPassphrase] = useState('');
+  const [confirmImportBundle, setConfirmImportBundle] = useState(false);
+  const [bundleImporting, setBundleImporting] = useState(false);
+  const [bundleImportError, setBundleImportError] = useState<string | null>(null);
+  const [bundleImportDone, setBundleImportDone] = useState(false);
   const [copiedNpub, setCopiedNpub] = useState(false);
   const [copied, setCopied] = useState(false);
   const [followInput, setFollowInput] = useState('');
@@ -233,9 +252,8 @@ export default function App() {
         setIdentity(id);
         mesh.setMyPubkey(id.pubkey);
 
-        // Parse shareable ?follow=<npub> link into a confirmation prompt (never auto-sign!)
-        const params = new URLSearchParams(window.location.search);
-        const followParam = params.get('follow');
+        // Parse shareable ?follow=<npub> or #follow=<npub> link into a confirmation prompt (never auto-sign!)
+        const followParam = extractFollowParamFromLocation(window.location);
         if (followParam) {
           const target = decodePubkeyInput(followParam);
           if (target && target !== id.pubkey) {
@@ -262,6 +280,23 @@ export default function App() {
       unsubPurged();
     };
   }, []);
+
+  // Handle live #follow=<npub> hash navigations (e.g. IPFS gateways)
+  useEffect(() => {
+    const onHashChange = () => {
+      if (!identity) return;
+      const followParam = extractFollowParamFromLocation(window.location);
+      if (followParam) {
+        const target = decodePubkeyInput(followParam);
+        if (target && target !== identity.pubkey) {
+          setPendingFollowPubkey(target);
+        }
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [identity?.pubkey]);
 
   // Join prioritized deterministic shards for followed authors (capped by overlay)
   useEffect(() => {
@@ -290,6 +325,12 @@ export default function App() {
     setExportedMnemonic(null);
     setImportNsecInput('');
     setConfirmRestoreNsec(false);
+    setBundleExportPassphrase('');
+    setBundleExportError(null);
+    setBundleImportInput('');
+    setBundleImportPassphrase('');
+    setConfirmImportBundle(false);
+    setBundleImportError(null);
     setPurgeStep(0);
     profileTriggerRef.current?.focus();
   }
@@ -410,7 +451,7 @@ export default function App() {
     try {
       const next = await loadOrCreateIdentity(true);
       setIdentity(next);
-      await mesh.switchIdentitySession(next.pubkey, prevPubkey);
+      await mesh.switchIdentitySession(next.pubkey, prevPubkey, next);
       setExportedNsec(null);
       setExportedMnemonic(null);
     } catch (err) {
@@ -494,7 +535,7 @@ export default function App() {
         restored = await importLocalNsec(trimmed);
       }
       setIdentity(restored);
-      await mesh.switchIdentitySession(restored.pubkey, prevPubkey);
+      await mesh.switchIdentitySession(restored.pubkey, prevPubkey, restored);
       setExportedNsec(null);
       setExportedMnemonic(null);
       setImportNsecInput('');
@@ -504,6 +545,100 @@ export default function App() {
     } catch (err) {
       setImportNsecError(err instanceof Error ? err.message : 'Failed to restore account');
       setConfirmRestoreNsec(false);
+    }
+  }
+
+  async function handleCopyEncryptedBundle() {
+    if (!identity || bundleExporting) return;
+    setBundleExportError(null);
+    setBundleExporting(true);
+    try {
+      const bundle = await exportEncryptedSessionBundle(bundleExportPassphrase, identity);
+      if (await safeCopy(bundle)) {
+        setBundleCopied(true);
+        setTimeout(() => setBundleCopied(false), 2000);
+        scheduleClipboardWipe();
+      } else {
+        setBundleExportError('Clipboard write failed — use Download .zirp Backup instead.');
+      }
+    } catch (err) {
+      setBundleExportError(err instanceof Error ? err.message : 'Failed to export session bundle');
+    } finally {
+      setBundleExporting(false);
+    }
+  }
+
+  async function handleDownloadEncryptedBundle() {
+    if (!identity || bundleExporting) return;
+    setBundleExportError(null);
+    setBundleExporting(true);
+    try {
+      const bundle = await exportEncryptedSessionBundle(bundleExportPassphrase, identity);
+      const blob = new Blob([bundle], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `zirp-session-${identity.pubkey.slice(0, 8)}.zirp.txt`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setBundleExportError(err instanceof Error ? err.message : 'Failed to download session bundle');
+    } finally {
+      setBundleExporting(false);
+    }
+  }
+
+  async function handleLoadBundleFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 300_000) {
+      setBundleImportError('Selected file is too large for a ZIRP session bundle.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      setBundleImportInput(text.trim());
+      setBundleImportError(null);
+      setConfirmImportBundle(false);
+    } catch {
+      setBundleImportError('Failed to read session backup file.');
+    }
+  }
+
+  async function handleImportBundle(e: React.FormEvent) {
+    e.preventDefault();
+    setBundleImportError(null);
+    setBundleImportDone(false);
+    if (!confirmImportBundle) {
+      setConfirmImportBundle(true);
+      return;
+    }
+    setBundleImporting(true);
+    try {
+      const prevPubkey = identity?.pubkey;
+      const restored = await importEncryptedSessionBundle(
+        bundleImportInput,
+        bundleImportPassphrase,
+        identity
+      );
+      setIdentity(restored);
+      await mesh.switchIdentitySession(restored.pubkey, prevPubkey, restored);
+      await mesh.reloadRuntimeSettings();
+      setExportedNsec(null);
+      setExportedMnemonic(null);
+      setBundleImportInput('');
+      setBundleImportPassphrase('');
+      setConfirmImportBundle(false);
+      setBundleImportDone(true);
+      setTimeout(() => setBundleImportDone(false), 4000);
+    } catch (err) {
+      setBundleImportError(err instanceof Error ? err.message : 'Failed to import session bundle');
+      setConfirmImportBundle(false);
+    } finally {
+      setBundleImporting(false);
     }
   }
 
@@ -1151,10 +1286,30 @@ export default function App() {
               Mode:{' '}
               <span className="text-zinc-200">
                 {identity.mode === 'nip07'
-                  ? 'NIP-07 Browser Extension'
+                  ? 'NIP-07 Browser Extension (cross-mirror)'
                   : 'Web Crypto Encrypted IndexedDB'}
               </span>
             </p>
+
+            {typeof window !== 'undefined' && window.nostr && identity.mode !== 'nip07' && (
+              <div className="mt-3 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3">
+                <p className="text-xs font-medium text-sky-200">
+                  Browser Extension Detected (NIP-07)
+                </p>
+                <p className="mt-0.5 text-[11px] text-sky-200/80">
+                  Use your extension so your identity works across every mirror without pasting
+                  secret keys.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleConnectNip07}
+                  className="mt-2 w-full rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/30"
+                >
+                  Connect NIP-07 Extension (window.nostr)
+                </button>
+                {nip07Error && <p className="mt-1 text-xs text-rose-400">{nip07Error}</p>}
+              </div>
+            )}
 
             {/* Profile Editor (kind: 0) */}
             <form onSubmit={handleSaveProfile} className="mt-4 space-y-2.5 border-b border-zinc-800 pb-4">
@@ -1441,18 +1596,120 @@ export default function App() {
               </div>
             )}
 
-            {typeof window !== 'undefined' && window.nostr && identity.mode !== 'nip07' && (
-              <div className="mt-3">
+            {/* Portable Session Bundle (1-Click Cross-Mirror Transfer) */}
+            <div className="mt-4 space-y-2.5 border-t border-zinc-800 pt-4">
+              <div>
+                <p className="text-xs font-medium text-zinc-200">
+                  Portable Session Bundle (Cross-Mirror Transfer)
+                </p>
+                <p className="mt-0.5 text-[11px] text-zinc-500">
+                  Passphrase-encrypted export (key, follows, mutes, mod packs, settings) to move
+                  between any mirror or <span className="font-mono">zirp.html</span>.
+                </p>
+              </div>
+              <input
+                type="password"
+                value={bundleExportPassphrase}
+                onChange={(e) => setBundleExportPassphrase(e.target.value)}
+                placeholder="Passphrase (min 8 chars) to encrypt export"
+                autoComplete="new-password"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+              />
+              <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={handleConnectNip07}
-                  className="w-full rounded-lg bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
+                  disabled={bundleExporting || bundleExportPassphrase.trim().length < 8}
+                  onClick={handleCopyEncryptedBundle}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
                 >
-                  Switch to NIP-07 Extension (window.nostr)
+                  {bundleCopied ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {bundleCopied ? 'Copied Bundle!' : 'Copy Bundle'}
                 </button>
-                {nip07Error && <p className="mt-1 text-xs text-rose-400">{nip07Error}</p>}
+                <button
+                  type="button"
+                  disabled={bundleExporting || bundleExportPassphrase.trim().length < 8}
+                  onClick={handleDownloadEncryptedBundle}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download .zirp
+                </button>
               </div>
-            )}
+              {bundleExportError && <p className="text-xs text-rose-400">{bundleExportError}</p>}
+
+              <form onSubmit={handleImportBundle} className="space-y-2 pt-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="import-bundle-input" className="text-xs text-zinc-400">
+                    Import Session Bundle
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-sky-400 hover:text-sky-300">
+                    <Upload className="h-3 w-3" />
+                    Load .zirp file
+                    <input
+                      type="file"
+                      accept=".zirp,.txt,text/plain"
+                      onChange={handleLoadBundleFile}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                <input
+                  id="import-bundle-input"
+                  type="password"
+                  value={bundleImportInput}
+                  onChange={(e) => {
+                    setBundleImportInput(e.target.value);
+                    setConfirmImportBundle(false);
+                  }}
+                  placeholder="Paste zirp-session-v1:… bundle"
+                  autoComplete="off"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                />
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    value={bundleImportPassphrase}
+                    onChange={(e) => setBundleImportPassphrase(e.target.value)}
+                    placeholder="Bundle passphrase"
+                    autoComplete="off"
+                    className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={
+                      bundleImporting ||
+                      !bundleImportInput.trim() ||
+                      bundleImportPassphrase.trim().length < 8
+                    }
+                    className="shrink-0 rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30 disabled:opacity-40"
+                  >
+                    {confirmImportBundle ? 'Confirm Import' : 'Import'}
+                  </button>
+                </div>
+                {confirmImportBundle && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                    <span>Replaces local key, mutes, and settings on this origin.</span>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmImportBundle(false)}
+                      className="shrink-0 underline hover:text-amber-100"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {bundleImportError && <p className="text-xs text-rose-400">{bundleImportError}</p>}
+                {bundleImportDone && (
+                  <p className="text-xs text-emerald-400">
+                    Session bundle imported! Key, follows, mutes, and settings restored.
+                  </p>
+                )}
+              </form>
+            </div>
 
             <button
               type="button"

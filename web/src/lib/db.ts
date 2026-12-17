@@ -133,7 +133,12 @@ export async function updateSettings(patch: Partial<AppSettings>): Promise<AppSe
  * only overwrite when incoming.created_at > existing.created_at (tie-break: lowest lexical id).
  */
 export async function putEventWithReplaceableRules(ev: StoredEvent): Promise<boolean> {
-  const isReplaceable = ev.kind === 0 || ev.kind === 3 || ev.kind === 10000 || ev.kind === 10002;
+  const isReplaceable =
+    ev.kind === 0 ||
+    ev.kind === 3 ||
+    ev.kind === 10000 ||
+    ev.kind === 10002 ||
+    ev.kind === 30078;
 
   if (!isReplaceable) {
     const existing = await db.events.get(ev.id);
@@ -142,10 +147,14 @@ export async function putEventWithReplaceableRules(ev: StoredEvent): Promise<boo
     return true;
   }
 
+  const getDTag = (row: { kind: number; tags: string[][] }) =>
+    row.kind === 30078 ? (row.tags.find((t) => t[0] === 'd')?.[1] ?? '') : '';
+  const targetDTag = getDTag(ev);
+
   const existingList = await db.events
     .where('[pubkey+created_at]')
     .between([ev.pubkey, Dexie.minKey], [ev.pubkey, Dexie.maxKey])
-    .filter((row) => row.kind === ev.kind)
+    .filter((row) => row.kind === ev.kind && getDTag(row) === targetDTag)
     .toArray();
 
   for (const old of existingList) {
@@ -179,7 +188,7 @@ export async function runLruEviction(myPubkey?: string): Promise<number> {
   }
 
   const isPinned = (ev: StoredEvent) =>
-    (ev.kind === 10000 && ev.pubkey === myPubkey) ||
+    ((ev.kind === 10000 || ev.kind === 30078) && ev.pubkey === myPubkey) ||
     ((ev.kind === 0 || ev.kind === 3 || ev.kind === 10002) && pinnedPubkeys.has(ev.pubkey));
 
   let evicted = 0;

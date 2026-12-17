@@ -38,6 +38,8 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
   const [nip65Input, setNip65Input] = useState(DEFAULT_NOSTR_RELAYS.join('\n'));
   const [nip65Status, setNip65Status] = useState<string | null>(null);
   const [nip65Publishing, setNip65Publishing] = useState(false);
+  const [prefsSyncStatus, setPrefsSyncStatus] = useState<string | null>(null);
+  const [prefsSyncing, setPrefsSyncing] = useState(false);
 
   const myNip65Event = useLiveQuery(
     () =>
@@ -118,6 +120,9 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
       return;
     }
     await subscribeModPack(decoded, modName);
+    if (settings.enableEncryptedPrefsSync && identity) {
+      void mesh.syncEncryptedPreferences(identity);
+    }
     setModPubkey('');
     setModName('');
   }
@@ -362,7 +367,12 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => unsubscribeModPack(pack.pubkey)}
+                  onClick={async () => {
+                    await unsubscribeModPack(pack.pubkey);
+                    if (settings.enableEncryptedPrefsSync && identity) {
+                      void mesh.syncEncryptedPreferences(identity);
+                    }
+                  }}
                   className="shrink-0 rounded px-2 py-1 text-zinc-400 hover:text-rose-400"
                 >
                   Unsubscribe
@@ -400,8 +410,61 @@ export function ModerationTab({ settings, identity }: ModerationTabProps) {
             <p className="mt-1 text-[11px] text-zinc-500">
               Mirrors your public posts to active WebSocket relays and fetches missed posts from
               people you follow—helpful for offline delivery and large follower counts. Private mute
-              lists (kind: 10000) are never sent.
+              lists (kind: 10000) and preferences (kind: 30078) stay excluded unless opted in below.
             </p>
+
+            <label className="mt-3 flex items-center justify-between gap-3">
+              <span className="text-zinc-300">
+                Encrypted cross-mirror mute &amp; preferences sync (NIP-44 via Nostr relays)
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(settings.enableEncryptedPrefsSync)}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  void updateSettings({ enableEncryptedPrefsSync: enabled });
+                  mesh.setEncryptedPrefsSync(enabled);
+                }}
+                className="h-4 w-4 accent-sky-500"
+              />
+            </label>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              Opt-in relay backup for your self-encrypted mute list (kind: 10000) and app settings /
+              mod packs (kind: 30078). Strictly excluded from public WebRTC shards.
+            </p>
+            {settings.enableEncryptedPrefsSync && identity && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={prefsSyncing}
+                  onClick={async () => {
+                    if (!identity || prefsSyncing) return;
+                    setPrefsSyncing(true);
+                    setPrefsSyncStatus(null);
+                    try {
+                      await mesh.syncMuteList(identity);
+                      await mesh.syncEncryptedPreferences(identity);
+                      await mesh.pullSelfAccountStateFromRelays(identity);
+                      setPrefsSyncStatus('Synced encrypted mutes & preferences with relays.');
+                    } catch (err) {
+                      setPrefsSyncStatus(
+                        err instanceof Error ? err.message : 'Encrypted sync failed'
+                      );
+                    } finally {
+                      setPrefsSyncing(false);
+                    }
+                  }}
+                  className="rounded-lg bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/30 disabled:opacity-40"
+                >
+                  {prefsSyncing ? 'Syncing…' : 'Sync & Pull Encrypted State Now'}
+                </button>
+                {prefsSyncStatus && (
+                  <span role="status" aria-live="polite" className="text-[11px] text-sky-400">
+                    {prefsSyncStatus}
+                  </span>
+                )}
+              </div>
+            )}
 
             <label className="mt-3 flex items-center justify-between gap-3">
               <span className="text-zinc-300">
