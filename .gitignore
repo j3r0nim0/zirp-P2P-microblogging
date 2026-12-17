@@ -27,6 +27,7 @@ coverage/
 seed-node/target/
 **/*.rs.bk
 *.db
+*.db-*
 *.sqlite*
 
 # Logs & Temp
