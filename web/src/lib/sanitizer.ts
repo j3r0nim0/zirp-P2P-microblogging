@@ -6,12 +6,13 @@ export const MAX_POST_CHARS = 500;
 export const MAX_POST_UTF8_BYTES = 2000;
 export const MAX_FUTURE_SKEW_SEC = 5 * 60; // +5 minutes
 const MAX_PAST_AGE_SEC = 30 * 86400; // -30 days
+const MAX_PAST_AGE_REPLACEABLE_SEC = 365 * 86400; // -365 days for replaceable profile/follows/mutes/relays/prefs
 export const MAX_EVENT_BYTES_DEFAULT = 2048;
 export const MAX_EVENT_BYTES_FOLLOW_LIST = 8192;
 export const MAX_TAGS_DEFAULT = 50;
 export const MAX_TAGS_FOLLOW_LIST = 500;
 
-export const ALLOWED_KINDS = new Set<number>([0, 1, 3, 6, 1984, 1985, 10000, 10002]);
+export const ALLOWED_KINDS = new Set<number>([0, 1, 3, 6, 1984, 1985, 10000, 10002, 30078]);
 
 export const ALLOWED_REPORT_CATEGORIES = new Set<ReportCategory>([
   'spam',
@@ -134,8 +135,19 @@ export function validateEventEnvelope(
     return { ok: false, reason: 'Event timestamp too far in the future' };
   }
 
-  if (event.created_at < nowSec - MAX_PAST_AGE_SEC) {
-    return { ok: false, reason: 'Event timestamp too old (>30 days)' };
+  const maxPastAge =
+    event.kind === 0 ||
+    event.kind === 3 ||
+    event.kind === 10000 ||
+    event.kind === 10002 ||
+    event.kind === 30078
+      ? MAX_PAST_AGE_REPLACEABLE_SEC
+      : MAX_PAST_AGE_SEC;
+  if (event.created_at < nowSec - maxPastAge) {
+    return {
+      ok: false,
+      reason: `Event timestamp too old (>${Math.round(maxPastAge / 86400)} days)`,
+    };
   }
 
   if (!Array.isArray(event.tags)) {
@@ -162,7 +174,10 @@ export function validateEventEnvelope(
     return { ok: false, reason: 'Content must be a string' };
   }
 
-  const maxBytes = event.kind === 3 ? MAX_EVENT_BYTES_FOLLOW_LIST : MAX_EVENT_BYTES_DEFAULT;
+  const maxBytes =
+    event.kind === 3 || event.kind === 10000 || event.kind === 30078
+      ? MAX_EVENT_BYTES_FOLLOW_LIST
+      : MAX_EVENT_BYTES_DEFAULT;
   const serializedBytes = new TextEncoder().encode(JSON.stringify(event)).byteLength;
   if (serializedBytes > maxBytes) {
     return { ok: false, reason: `Event exceeds max byte size (${maxBytes})` };
@@ -217,6 +232,20 @@ export function validateEventEnvelope(
 
   if (event.kind === 10000 && event.tags.length > 0) {
     return { ok: false, reason: 'kind 10000 must not contain plaintext outer tags' };
+  }
+
+  if (event.kind === 30078) {
+    if (
+      event.tags.length !== 1 ||
+      event.tags[0].length !== 2 ||
+      event.tags[0][0] !== 'd' ||
+      event.tags[0][1] !== 'zirp-prefs-v1'
+    ) {
+      return { ok: false, reason: 'kind 30078 must carry a single ["d", "zirp-prefs-v1"] tag' };
+    }
+    if (event.content.trim().length === 0) {
+      return { ok: false, reason: 'kind 30078 must contain encrypted preferences payload' };
+    }
   }
 
   if (event.kind === 10002) {

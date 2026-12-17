@@ -76,8 +76,11 @@ export SEED_API_TOKEN="$(openssl rand -hex 32)"
 docker compose up --build -d
 ```
 
-## Cloudflare Pages Deployment (`web/`)
+## 1-Click Fork & Mirror Deployment (`web/`)
 
+Anyone can fork this repository and host an interchangeable mirror joining the exact same WebRTC shards and Nostr relays. Both `?follow=<npub>` and `#follow=<npub>` (IPFS/hash-friendly) invite URLs are supported, and users can move between mirrors in seconds using **NIP-07 browser extensions**, **opt-in NIP-44 encrypted relay sync** (`kind: 10000` / `kind: 30078`), or a **passphrase-encrypted Portable Session Bundle** (`.zirp.txt`).
+
+### Cloudflare Pages
 `web/public/_headers` (CSP + clickjacking protection), `web/public/_redirects` (SPA fallback), and `web/wrangler.toml` are preconfigured for Cloudflare Pages.
 
 ```bash
@@ -88,7 +91,18 @@ npm run deploy:cf
 
 For Git-connected Cloudflare Pages builds, set **Root directory** to `web`, **Build command** to `npm run build`, and **Build output directory** to `dist`.
 
-> **Origin Isolation Security Note:** Because browser `IndexedDB` and WebCrypto key handles are scoped per origin (`scheme://host`), serve production mirrors from a dedicated custom domain or subdomain (e.g. Cloudflare Pages with `_headers` HTTP security headers) rather than sharing a multi-repository `<user>.github.io` origin with untrusted sibling pages.
+### GitHub Pages / Vercel / Netlify (Zero-Config)
+- **GitHub Pages:** [`.github/workflows/pages.yml`](.github/workflows/pages.yml) automatically builds `web/dist` and deploys on pushes to `main`.
+- **Vercel:** Root [`vercel.json`](vercel.json) is preconfigured (`web/` build, `web/dist` output, strict CSP & `/zirp.html` headers). Connect your fork and deploy with zero settings.
+- **Netlify:** Root [`netlify.toml`](netlify.toml) is preconfigured (`base = "web"`, `publish = "dist"`, strict CSP & `/zirp.html` headers). Connect your fork and deploy with zero settings.
+
+### Self-Hosted Docker (Non-Root Nginx on Port `8080`)
+```bash
+docker build -t zirp-web ./web
+docker run --rm -p 8080:8080 zirp-web
+```
+
+> **Origin Isolation Security Note:** Because browser `IndexedDB` and WebCrypto key handles are scoped per origin (`scheme://host`), serve production mirrors from a dedicated custom domain or subdomain (e.g. Cloudflare Pages, Vercel, Netlify, IPFS gateway CID, or Docker behind HTTPS with CSP headers) rather than sharing a multi-repository `<user>.github.io` origin with untrusted sibling pages. Use a NIP-07 extension or a Portable Session Bundle when switching origins.
 
 ## Seed Node Local API & Example Bot Script
 
