@@ -7,6 +7,7 @@ import { formatHandle, shortKey } from '../lib/handles';
 import { assessPubkey, loadPrefetchedWotContext } from '../lib/heuristics';
 import type { ActiveIdentity } from '../lib/keystore';
 import { mesh } from '../lib/mesh';
+import { WELCOME_BOT_PUBKEY } from '../lib/welcomeBot';
 import type { ProfileMetadata } from '../types/nostr';
 
 interface BotsTabProps {
@@ -87,7 +88,9 @@ export function BotsTab({
         <p className="font-medium text-zinc-200">Opt-In Bot &amp; Seed-Peer Directory</p>
         <p className="mt-1">
           Bots are hidden from your Home timeline by default. Follow a bot here to receive its
-          posts—every followed headless bot also acts as a 24/7 mesh seed peer.
+          posts—every followed headless bot also acts as a 24/7 mesh seed peer. Bot operators: set{' '}
+          <span className="font-mono text-zinc-300">SEED_BOT_OPERATOR=&lt;your_npub&gt;</span> on
+          your seed node to unlock <span className="text-zinc-200">Confirm Claim</span>.
         </p>
         <label className="mt-2.5 flex cursor-pointer items-center justify-between gap-3 border-t border-zinc-800/80 pt-2.5 text-zinc-300">
           <span>Only show bots in my Web of Trust (1-hop / 2-hop / operator-vouched)</span>
@@ -108,14 +111,17 @@ export function BotsTab({
       ) : (
         <ul className="divide-y divide-zinc-800/70 rounded-xl border border-zinc-800/80">
           {rankedBots.map(({ bot, inWot }) => {
+            const isWelcomeBot = bot.pubkey === WELCOME_BOT_PUBKEY;
             const isFollowing = followedSet.has(bot.pubkey);
             const isVerified = Boolean(
-              bot.operator && claimIds.has(`${bot.operator}:${bot.pubkey}`)
+              !isWelcomeBot && bot.operator && claimIds.has(`${bot.operator}:${bot.pubkey}`)
             );
             const isClaimedByMe = Boolean(
-              identity && claimIds.has(`${identity.pubkey}:${bot.pubkey}`)
+              !isWelcomeBot && identity && claimIds.has(`${identity.pubkey}:${bot.pubkey}`)
             );
-            const pointsToMe = Boolean(identity && bot.operator === identity.pubkey);
+            const pointsToMe = Boolean(
+              !isWelcomeBot && identity && bot.operator === identity.pubkey
+            );
             const operatorProfile = bot.operator ? profilesMap.get(bot.operator) : undefined;
 
             return (
@@ -129,7 +135,13 @@ export function BotsTab({
                       </span>
                       <span className="font-mono text-xs text-zinc-500">{shortKey(bot.pubkey)}</span>
 
-                      {inWot && !isFollowing && (
+                      {isWelcomeBot && (
+                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                          Built-in Guide
+                        </span>
+                      )}
+
+                      {inWot && !isFollowing && !isWelcomeBot && (
                         <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
                           WoT Vouched
                         </span>
@@ -169,20 +181,20 @@ export function BotsTab({
                       {isFollowing ? 'Unfollow' : 'Follow Bot'}
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => mesh.setBotOperatorClaim(bot.pubkey, !isClaimedByMe, identity)}
-                      className={`inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition ${
-                        isClaimedByMe
-                          ? 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300'
-                          : pointsToMe
-                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                            : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'
-                      }`}
-                    >
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                      {isClaimedByMe ? 'Unclaim' : pointsToMe ? 'Confirm Claim' : 'Claim Bot'}
-                    </button>
+                    {!isWelcomeBot && (pointsToMe || isClaimedByMe) && (
+                      <button
+                        type="button"
+                        onClick={() => mesh.setBotOperatorClaim(bot.pubkey, !isClaimedByMe, identity)}
+                        className={`inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition ${
+                          isClaimedByMe
+                            ? 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300'
+                            : 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                        }`}
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        {isClaimedByMe ? 'Unclaim' : 'Confirm Claim'}
+                      </button>
+                    )}
                   </div>
                 )}
               </li>
