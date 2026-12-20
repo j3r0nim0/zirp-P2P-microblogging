@@ -102,6 +102,21 @@ docker build -t zirp-web ./web
 docker run --rm -p 8080:8080 zirp-web
 ```
 
+### IPFS Content-Addressed Archive (`.car`)
+Build a deterministic IPFS Content Archive (`.car`) locally without running an IPFS daemon or exposing any server IP address:
+
+```bash
+cd web
+npm run build
+npm run build:car
+npx --yes ipfs-car@3.1.0 roots dist-ipfs/zirp-web.car
+npx --yes ipfs-car@3.1.0 ls dist-ipfs/zirp-web.car
+```
+
+Upload `dist-ipfs/zirp-web.car` (or the release archive from GitHub Releases) to a pinning service (e.g. Filebase, Storacha, or Pinata) so their nodes advertise the blocks on the IPFS DHT without exposing your own IP, or import it into a dedicated public Kubo node with `ipfs dag import zirp-web.car`. Once pinned, open the exact content-verified build at:
+- `ipfs://<CID>/` (Brave / IPFS Companion)
+- `https://ipfs.io/ipfs/<CID>/` or `https://dweb.link/ipfs/<CID>/` (supports `#follow=<npub>` hash invites)
+
 > **Origin Isolation Security Note:** Because browser `IndexedDB` and WebCrypto key handles are scoped per origin (`scheme://host`), serve production mirrors from a dedicated custom domain or subdomain (e.g. Cloudflare Pages, Vercel, Netlify, IPFS gateway CID, or Docker behind HTTPS with CSP headers) rather than sharing a multi-repository `<user>.github.io` origin with untrusted sibling pages. Use a NIP-07 extension or a Portable Session Bundle when switching origins.
 
 ## Seed Node Local API & Example Bot Script

@@ -8,6 +8,7 @@
     "dev": "vite",
     "build:singlefile": "vite build --config vite.singlefile.config.ts && cp dist-single/index.html public/zirp.html",
     "build": "tsc -b && npm run build:singlefile && vite build",
+    "build:car": "mkdir -p dist-ipfs && npx --yes ipfs-car@3.1.0 pack dist --no-wrap -o dist-ipfs/zirp-web.car",
     "preview": "vite preview",
     "test": "vitest run",
     "deploy:cf": "npm run build && npx wrangler pages deploy dist"
