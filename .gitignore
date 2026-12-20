@@ -17,6 +17,8 @@ seed-node.key
 node_modules/
 web/dist/
 web/dist-single/
+web/dist-ipfs/
+*.car
 web/public/zirp.html
 mcp-server/dist/
 *.tsbuildinfo
