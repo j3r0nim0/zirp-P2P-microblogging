@@ -138,6 +138,30 @@ echo "Piped cron update" | python3 seed-node/examples/post_bot.py --stdin
 python3 seed-node/examples/post_bot.py --events
 ```
 
+## Network Observability (Passive Relay & Mesh Stats)
+
+Inspect network activity with zero client telemetry using the read-only observer CLI (`scripts/network-stats.mjs`, Node.js 22+, zero external dependencies). It queries `DEFAULT_NOSTR_RELAYS` for `#t: ['zirp-bot']` activity and passively listens to Trystero's ephemeral `zirp-shard-0..15` signaling events:
+
+```bash
+# Default: 15s live signaling listen + 24h bot activity
+node scripts/network-stats.mjs
+
+# Full 60s Trystero announce cycle + 7-day bot lookback
+node scripts/network-stats.mjs --listen 65 --hours 168
+
+# Machine-readable JSON output
+node scripts/network-stats.mjs --json
+
+# Include your local zirp-seed-node /info metrics (optional)
+SEED_URL=http://127.0.0.1:8787 SEED_API_TOKEN="your-token" node scripts/network-stats.mjs
+```
+
+Run the observer parity tests (verified against `@trystero-p2p/core` and `@trystero-p2p/nostr`):
+
+```bash
+node --test scripts/network-stats.test.mjs
+```
+
 ## License & Neutral Client Notice
 
 - **Core Web Client (`web/`) & Hybrid Seed Daemon (`seed-node/`):** Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE). Any modified fork or network-hosted mirror must publish its corresponding source code under the same license.
