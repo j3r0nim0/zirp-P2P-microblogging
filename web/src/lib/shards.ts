@@ -12,9 +12,9 @@ export function normalizeShardCount(raw?: number): number {
 
 export const DEFAULT_NOSTR_RELAYS = [
   'wss://relay.primal.net',
-  'wss://nos.lol',
-  'wss://nostr.mom',
   'wss://relay.damus.io',
+  'wss://relay.snort.social',
+  'wss://yabu.me',
 ];
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
