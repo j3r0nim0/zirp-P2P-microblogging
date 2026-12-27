@@ -8,9 +8,9 @@ export const TRYSTERO_LIB_NAME = 'Trystero';
 export const VALID_SHARD_COUNTS = [16, 64, 128, 256];
 export const DEFAULT_NOSTR_RELAYS = [
   'wss://relay.primal.net',
-  'wss://nos.lol',
-  'wss://nostr.mom',
   'wss://relay.damus.io',
+  'wss://relay.snort.social',
+  'wss://yabu.me',
 ];
 
 const CONNECT_TIMEOUT_MS = 6_000;
