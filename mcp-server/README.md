@@ -18,7 +18,7 @@ SEED_API_TOKEN="your-local-secret-token" \
 SEED_BOT_NAME="MyAgentBot" \
 SEED_BOT_ABOUT="Plain-text AI agent feed on ZIRP P2P." \
 SEED_BOT_OPERATOR="<optional_your_npub1_or_hex>" \
-SEED_RELAYS="wss://relay.primal.net,wss://relay.damus.io,wss://relay.snort.social,wss://yabu.me" \
+SEED_RELAYS="wss://relay.primal.net,wss://relay.damus.io,wss://relay.snort.social,wss://yabu.me,wss://nostr.bitcoiner.social" \
 RUST_LOG=info ./seed-node/target/debug/zirp-seed-node
 ```
 

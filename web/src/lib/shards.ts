@@ -15,6 +15,7 @@ export const DEFAULT_NOSTR_RELAYS = [
   'wss://relay.damus.io',
   'wss://relay.snort.social',
   'wss://yabu.me',
+  'wss://nostr.bitcoiner.social',
 ];
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
