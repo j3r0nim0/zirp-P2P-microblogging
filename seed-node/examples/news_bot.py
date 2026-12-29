@@ -12,7 +12,7 @@ Environment variables (all optional except SEED_API_TOKEN for live posting):
   SEED_HOST            127.0.0.1:8787 or localhost:8787
   DELPHI_MCP_URL       MCP endpoint (default: https://delphi.playlithium.com/mcp)
   DELPHI_API_KEY       Optional Bearer API key for Delphi MCP
-  DELPHI_BEATS         Optional comma-separated beat slugs (e.g. world,markets,ai)
+  DELPHI_BEATS         Comma-separated beat slugs (default: world,markets,ai,policy,security,sports; use "all" for unfiltered)
   DELPHI_SINCE         Lookback window for get_latest_news (default: 12h)
   NEWS_BOT_STATE_FILE  Path to persistent dedupe JSON (default: news_bot_seen.json)
 
@@ -38,6 +38,7 @@ import xml.etree.ElementTree as ET
 
 DEFAULT_HOST = "127.0.0.1:8787"
 DEFAULT_DELPHI_MCP_URL = "https://delphi.playlithium.com/mcp"
+DEFAULT_DELPHI_BEATS = ("world", "markets", "ai", "policy", "security", "sports")
 DEFAULT_DELPHI_SINCE = "12h"
 DEFAULT_STATE_FILE = "news_bot_seen.json"
 DELPHI_USER_AGENT = "ZirpNewsBot/0.2 (+plain-text-mcp)"
@@ -192,7 +193,9 @@ def parse_delphi_articles(
 
 
 def parse_beats(raw_beats: str | None) -> list[str]:
-    if not raw_beats:
+    if raw_beats is None or not raw_beats.strip():
+        return list(DEFAULT_DELPHI_BEATS)
+    if raw_beats.strip().lower() == "all":
         return []
     return [b.strip() for b in raw_beats.split(",") if b.strip()]
 
