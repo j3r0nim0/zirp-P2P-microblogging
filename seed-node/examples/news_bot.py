@@ -62,6 +62,8 @@ TAG_RE = re.compile(r"<[^>]+>")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 PROMO_PREFIX_RE = re.compile(r"^\[(?:virtual event|webinar|sponsored|event)\]\s*", re.IGNORECASE)
+EXCLUDED_CATEGORIES = frozenset({"filings", "sec-filings"})
+EXCLUDED_SOURCE_RE = re.compile(r"^(?:sec(?:\s+edgar)?|edgar)$", re.IGNORECASE)
 CATEGORY_ACRONYMS = {"ai": "AI", "sec": "SEC", "ipo": "IPO", "us": "US", "eu": "EU", "uk": "UK"}
 
 
@@ -157,8 +159,13 @@ def parse_delphi_articles(
         if published_dt is not None and published_dt > cutoff:
             continue
 
-        source = clean_plain_text(str(article.get("source") or "")) or "Delphi"
-        category = format_category(str(article.get("category") or ""))
+        raw_source = clean_plain_text(str(article.get("source") or ""))
+        raw_category = clean_plain_text(str(article.get("category") or ""))
+        if raw_category.lower() in EXCLUDED_CATEGORIES or EXCLUDED_SOURCE_RE.match(raw_source):
+            continue
+
+        source = raw_source or "Delphi"
+        category = format_category(raw_category)
         summary = clean_plain_text(str(article.get("summary") or ""))
         try:
             source_count = int(article.get("source_count") or 1)
