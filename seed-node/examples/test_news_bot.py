@@ -58,6 +58,31 @@ class NewsBotTests(unittest.TestCase):
                 "published_at": now.isoformat(),
             },
             {
+                "id": "filing-1",
+                "title": "Rigetti Computing, Inc. — 8-K filing",
+                "source": "SEC EDGAR",
+                "category": "filings",
+                "summary": "Filed: 2026-12-29 AccNo: 0001104659-26-141165",
+                "published_at": now.isoformat(),
+            },
+            {
+                "id": "filing-2",
+                "title": "Example Corp Form 10-K",
+                "source": "EDGAR",
+                "category": "markets",
+                "summary": "Annual report",
+                "published_at": now.isoformat(),
+            },
+            {
+                "id": "valid-sec-news",
+                "title": "SEC approves new market disclosure rule",
+                "source": "Reuters",
+                "category": "markets",
+                "summary": "Regulators finalized the rule on Tuesday.",
+                "published_at": (now - timedelta(minutes=10)).isoformat(),
+                "source_count": 2,
+            },
+            {
                 "id": "valid-1",
                 "title": "Fresh global story",
                 "source": "France 24",
@@ -70,8 +95,9 @@ class NewsBotTests(unittest.TestCase):
         ]
 
         parsed = news_bot.parse_delphi_articles(raw_articles, now=now)
-        self.assertEqual(len(parsed), 1)
-        item = parsed[0]
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual([p["source"] for p in parsed], ["Reuters", "France 24"])
+        item = parsed[1]
         self.assertEqual(item["source"], "France 24")
         self.assertEqual(item["category"], "East Asia")
         self.assertEqual(item["source_count"], 4)
