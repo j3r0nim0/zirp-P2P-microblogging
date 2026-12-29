@@ -222,6 +222,18 @@ class NewsBotTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["category"], "Markets")
 
+    def test_parse_beats_defaults_and_overrides(self) -> None:
+        self.assertEqual(
+            news_bot.parse_beats(None),
+            ["world", "markets", "ai", "policy", "security", "sports"],
+        )
+        self.assertEqual(
+            news_bot.parse_beats(""),
+            ["world", "markets", "ai", "policy", "security", "sports"],
+        )
+        self.assertEqual(news_bot.parse_beats("all"), [])
+        self.assertEqual(news_bot.parse_beats("world, sports "), ["world", "sports"])
+
 
 if __name__ == "__main__":
     unittest.main()
